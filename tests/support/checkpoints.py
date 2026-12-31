@@ -10,7 +10,7 @@ from emmy.compiler.loader.exl3 import decode_trellis, fold_hadamard, pack_trelli
 _rng = np.random.default_rng(7)
 
 
-def exl3_linear_tensors(base: str, n: int, k: int, K: int = 2, cb: int = 0):
+def exl3_linear_tensors(base: str, n: int, k: int, K: float = 2, cb: int = 0):
     """Build one EXL3-coded linear and its logical ``(n, k)`` fp16 reference weight."""
     torch = pytest.importorskip("torch")
 

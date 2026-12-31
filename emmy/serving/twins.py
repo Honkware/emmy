@@ -877,7 +877,7 @@ def _spell_expert_twins(name: str, graph: Graph, storage: dict, *, lead: tuple[i
             base = modules[proj]
             args = _spell_args(base, storage[base])
             specs[inp] = (args["cb"], (*lead, *args["shapes"]["trellis"]))
-            profile.append((inp, int(storage[base]["bits_per_weight"]), specs[inp]))
+            profile.append((inp, storage[base]["bits_per_weight"], specs[inp]))
         frozen = tuple(profile)
         if frozen in seen:
             continue
@@ -887,7 +887,7 @@ def _spell_expert_twins(name: str, graph: Graph, storage: dict, *, lead: tuple[i
         except ValueError:
             continue  # a different expert width/layout; another structural twin owns it
         seen.add(frozen)
-        rates = "-".join(str(b) for b in sorted({bits for _inp, bits, _spec in profile}))
+        rates = "-".join(f"{b:g}" for b in sorted({bits for _inp, bits, _spec in profile}))
         out[f"{name}@b{rates}"] = candidate
     if not out:
         raise ValueError(f"no coded routed-expert allocation matches serving twin {name!r}")
@@ -1063,14 +1063,14 @@ def _spell_one(
         if any(not _storage_matches_weight(storage[base], graph.nodes[weights[mod]].op) for mod, base in matched.items()):
             continue
         hits = matched
-        profile = tuple(sorted((mod, int(storage[base]["bits_per_weight"])) for mod, base in hits.items()))
+        profile = tuple(sorted((mod, storage[base]["bits_per_weight"]) for mod, base in hits.items()))
         if not profile or profile in seen:
             continue
         seen.add(profile)
         g = graph.copy()
         for mod, base in hits.items():
             _spell_trellis_linear(g, weights[mod], **_spell_args(base, storage[base]))
-        out["-".join(str(b) for b in sorted({b for _, b in profile}))] = g
+        out["-".join(f"{b:g}" for b in sorted({b for _, b in profile}))] = g
     return out
 
 

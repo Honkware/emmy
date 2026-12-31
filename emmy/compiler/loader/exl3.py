@@ -4,8 +4,8 @@ An EXL3 linear stores its logical ``(in_features = k, out_features = n)`` weight
 ``(in, out)``, ``y = x @ W`` — as sibling tensors:
 
 - ``trellis`` int16 ``(k/16, n/16, 16*K)``: the packed codes, one self-contained tail-biting trellis
-  walk per 16x16 weight tile. ``K = trellis.shape[-1] // 16`` is the integer bits/weight (1..8) and is
-  the ONLY place K is recorded.
+  walk per 16x16 weight tile. ``K = trellis.shape[-1] / 16`` is the bits/weight (1..8, or 1.5, 2.5,
+  3.5 under the mul1 codebook) and is the ONLY place K is recorded.
 - ``suh`` fp16 ``(k,)`` / ``svh`` fp16 ``(n,)``: input/output-side per-channel multipliers (random
   signs with every scale folded in); together with the fixed 128-block Hadamard transform they restore
   the original basis.
@@ -18,7 +18,7 @@ code stream, the 3INST computed codebook (exact uint32 + fp16 arithmetic, bit-ex
 kernels), the mma-fragment tile ordering, then the fold
 ``W = diag(suh) . H128 . W_hat . H128 . diag(svh)`` with ``1/sqrt(128)`` per side.
 
-Format reference: exllamav3 v1.4.0 — ``exl3_dq.cuh`` (bit windows), ``pack.cu`` (stream layout),
+Format reference: exllamav3 v1.7.6 — ``exl3_dq.cuh`` (bit windows), ``pack.cu`` / ``frac.cu`` (stream layout),
 ``codebook.cuh`` (3INST), ``exl3_lib/quantize.py`` (``tensor_core_perm``, ``codebook_scale``),
 ``reconstruct.cu`` (tile grid, Hadamard fold). Loader-band module: downstream of the frontend a
 decoded weight is just a constant.
@@ -67,31 +67,45 @@ _PERM = _tile_perm()  # step → row-major position
 _PERM_INV = np.argsort(_PERM)  # row-major position → step
 
 
-def _check_trellis(trellis: np.ndarray) -> int:
-    """Validate a packed trellis tensor and return K (integer bits/weight, 1..8)."""
+def step_pair(words: int, cb: int = 2) -> int:
+    """Bits two consecutive steps take in a tile of ``words`` int16 words under codebook ``cb``.
+
+    A tile holds ``16 * words`` bits over 256 steps, so the pair takes ``words // 8``: ``2*K`` at a
+    whole rate, and ``2*K`` odd at a half rate, where the steps take ``K - 0.5`` and ``K + 0.5``
+    fresh bits in turn and the odd step carries the extra one (``frac_d`` under mask 0xAAAA in
+    exllamav3's ``frac.cu``). Whole rates run 1..8; the half rates are 1.5, 2.5 and 3.5, and only
+    the mul1 codebook has them.
+    """
+    pair, rem = divmod(words, 8)
+    if rem or not (pair in (3, 5, 7) or (pair % 2 == 0 and 2 <= pair <= 16)):
+        raise ValueError(f"trellis last dim {words} does not encode a rate: 16*K words, K in 1..8 or 1.5, 2.5, 3.5")
+    if pair % 2 and cb != 2:
+        raise ValueError(f"trellis last dim {words} is a half rate, which only the mul1 codebook has; got codebook {cb}")
+    return pair
+
+
+def _check_trellis(trellis: np.ndarray, cb: int = 2) -> np.ndarray:
+    """Validate a packed trellis tensor and return the stream bit where each of its 256 windows ends."""
     if trellis.ndim != 3:
         raise ValueError(f"trellis must be 3-D (k/16, n/16, 16*K), got shape {trellis.shape}")
     if trellis.dtype not in (np.int16, np.uint16):
         raise ValueError(f"trellis must be int16 words, got {trellis.dtype}")
-    K, rem = divmod(trellis.shape[-1], 16)
-    if rem or not 1 <= K <= 8:
-        raise ValueError(f"trellis last dim {trellis.shape[-1]} does not encode an integer K in [1, 8]")
-    return K
+    return np.arange(1, 257) * step_pair(trellis.shape[-1], cb) // 2
 
 
-def _batch_windows(u16: np.ndarray, K: int) -> np.ndarray:
+def _batch_windows(u16: np.ndarray, ends: np.ndarray) -> np.ndarray:
     """``(T, 16*K)`` uint16 packed tiles → ``(T, 256)`` uint16 windows.
 
     Stream convention (``pack.cu`` / ``exl3_dq.cuh``): consecutive int16 pairs join into
     little-endian uint32s — the odd word of each pair holds the EARLIER bits, an artifact of the
-    SWAP16 store — and bits are MSB-first within each uint32. Window ``t`` is stream bits
-    ``[(t+1)*K - 16, (t+1)*K) mod 256*K`` (tail-biting: step 0 borrows the stream's last ``16-K``
-    bits). A 16-bit window spans at most two uint32 words, so it is one shift out of the uint64
-    join of the circularly adjacent word pair.
+    SWAP16 store — and bits are MSB-first within each uint32. Window ``t`` is the 16 stream bits
+    that end at ``ends[t]``, circularly (tail-biting: step 0 borrows the stream's last bits); at a
+    whole rate that is ``[(t+1)*K - 16, (t+1)*K) mod 256*K``. A 16-bit window spans at most two
+    uint32 words, so it is one shift out of the uint64 join of the circularly adjacent word pair.
     """
     u32 = u16[:, 0::2].astype(np.uint64) | (u16[:, 1::2].astype(np.uint64) << np.uint64(16))
-    nbits, nwords = 256 * K, 8 * K
-    start = (np.arange(1, 257) * K - 16) % nbits  # first stream-bit index of each window
+    nwords = u32.shape[1]
+    start = (ends - 16) % (32 * nwords)  # first stream-bit index of each window
     word = start // 32
     joined = (u32[:, word] << np.uint64(32)) | u32[:, (word + 1) % nwords]
     shift = (np.uint64(48) - (start % 32)).astype(np.uint64)
@@ -103,37 +117,41 @@ def trellis_windows(trellis: np.ndarray) -> np.ndarray:
 
     ``window(t)`` is the 16-bit trellis state whose codebook value is weight step ``t``. The
     tail-biting overlap invariant ``window(t) >> K == window(t-1) mod 2^(16-K)`` holds circularly
-    on every valid stream (a useful self-check against real checkpoint data).
+    on every valid stream (a useful self-check against real checkpoint data); at a half rate ``K``
+    there is the step's own count of fresh bits.
     """
-    K = _check_trellis(trellis)
-    kt, nt = trellis.shape[:2]
-    tiles = np.ascontiguousarray(trellis).view(np.uint16).reshape(kt * nt, 16 * K)
+    ends = _check_trellis(trellis)
+    kt, nt, words = trellis.shape
+    tiles = np.ascontiguousarray(trellis).view(np.uint16).reshape(kt * nt, words)
     out = np.empty((kt * nt, 256), dtype=np.uint16)
     for lo in range(0, len(tiles), _TILE_BATCH):
-        out[lo : lo + _TILE_BATCH] = _batch_windows(tiles[lo : lo + _TILE_BATCH], K)
+        out[lo : lo + _TILE_BATCH] = _batch_windows(tiles[lo : lo + _TILE_BATCH], ends)
     return out.reshape(kt, nt, 256)
 
 
-def pack_trellis(windows: np.ndarray, K: int) -> np.ndarray:
+def pack_trellis(windows: np.ndarray, K: float) -> np.ndarray:
     """Inverse of :func:`trellis_windows` — repack windows into the stored int16 stream.
 
-    Keeps the K fresh (lowest) bits of each window, concatenates them MSB-first into the
+    Keeps the fresh (lowest) bits of each window, concatenates them MSB-first into the
     ``256*K``-bit circular stream, and stores each uint32-aligned word pair half-swapped (the
     SWAP16 layout of ``pack_trellis_kernel``). Validation / fixture support: the byte-exact
     roundtrip ``pack_trellis(trellis_windows(t), K) == t`` pins the placement of every bit.
     """
     if windows.shape[-1] != 256:
         raise ValueError(f"windows last dim must be 256, got {windows.shape}")
-    if not 1 <= K <= 8:
-        raise ValueError(f"K must be in [1, 8], got {K}")
+    words = int(16 * K)
+    ends = np.arange(1, 257) * step_pair(words if words == 16 * K else 0) // 2
     lead = windows.shape[:-1]
-    fresh = windows.reshape(-1, 256).astype(np.uint32) & np.uint32((1 << K) - 1)
-    bits = (fresh[:, :, None] >> (K - 1 - np.arange(K))[None, None, :]) & 1
-    u32 = (bits.reshape(-1, 8 * K, 32) << (31 - np.arange(32))[None, None, :]).sum(axis=2).astype(np.uint32)
-    out = np.empty((u32.shape[0], 16 * K), dtype=np.uint16)
+    flat = windows.reshape(-1, 256).astype(np.uint32)
+    # Stream bit ``b`` belongs to the first step that ends past it, and is that step's window bit ``end - 1 - b``.
+    stream = np.arange(16 * words)
+    step = np.searchsorted(ends, stream, side="right")
+    bits = (flat[:, step] >> (ends[step] - 1 - stream)) & 1
+    u32 = (bits.reshape(-1, words // 2, 32) << (31 - np.arange(32))).sum(axis=2).astype(np.uint32)
+    out = np.empty((u32.shape[0], words), dtype=np.uint16)
     out[:, 0::2] = (u32 & np.uint32(0xFFFF)).astype(np.uint16)
     out[:, 1::2] = (u32 >> np.uint32(16)).astype(np.uint16)
-    return out.view(np.int16).reshape(*lead, 16 * K)
+    return out.view(np.int16).reshape(*lead, words)
 
 
 def codebook_values(windows: np.ndarray, cb: int = 0) -> np.ndarray:
@@ -177,12 +195,12 @@ def decode_trellis(trellis: np.ndarray, cb: int = 0) -> np.ndarray:
     exllamav3's own reconstruction bit-exactly; :func:`fold_hadamard` restores the original basis.
     Tiles are independent walks and decode fully vectorized, in batches that bound peak memory.
     """
-    K = _check_trellis(trellis)
-    kt, nt = trellis.shape[:2]
-    tiles = np.ascontiguousarray(trellis).view(np.uint16).reshape(kt * nt, 16 * K)
+    ends = _check_trellis(trellis, cb)
+    kt, nt, words = trellis.shape
+    tiles = np.ascontiguousarray(trellis).view(np.uint16).reshape(kt * nt, words)
     out = np.empty((kt * nt, 256), dtype=np.float16)
     for lo in range(0, len(tiles), _TILE_BATCH):
-        vals = codebook_values(_batch_windows(tiles[lo : lo + _TILE_BATCH], K), cb)
+        vals = codebook_values(_batch_windows(tiles[lo : lo + _TILE_BATCH], ends), cb)
         out[lo : lo + _TILE_BATCH] = vals[:, _PERM_INV]  # step order → row-major tile order
     return out.reshape(kt, nt, 16, 16).transpose(0, 2, 1, 3).reshape(16 * kt, 16 * nt)
 

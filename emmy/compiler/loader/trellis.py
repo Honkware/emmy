@@ -23,6 +23,7 @@ from emmy.compiler.ir.tensor.ir import (
     IndexSource,
     RangeOp,
 )
+from emmy.compiler.loader.exl3 import step_pair
 from emmy.compiler.pipeline.passes.frontend.decomposition._broadcast import broadcast_to
 
 
@@ -123,33 +124,40 @@ class _Builder:
         return self.indexed(src, shape, coords, suffix)
 
 
-def _unpack_windows(b: _Builder, codes: str) -> tuple[str, int, int]:
+def _unpack_windows(b: _Builder, codes: str, cb: int) -> tuple[str, int, int]:
     """Packed int16 code words → one circular uint32 window per tile step. Every axis before the three
     code axes — the picks of a gathered expert stack — rides along unchanged."""
     code_shape = tuple(d.as_static() for d in b.node(codes).output.shape)
     *lead, kt, nt, packed = code_shape
-    K = packed // 16
-    word_shape = (*lead, kt, nt, 8 * K)
+    # Two steps take ``pair`` bits: 2*K at a whole rate, odd at a half rate, where the odd step carries the extra bit.
+    pair = step_pair(packed, cb)
+    half = pair % 2 == 1
+    K, words, modulus = pair // 2, packed // 2, 16 * packed
+    word_shape = (*lead, kt, nt, words)
     u16 = b.bitcast(codes, "u16", "codes_u16")
     even = b.cast(b.strided(u16, word_shape, 2, 0, "word_even"), "u32", "word_even_u32")
     odd = b.cast(b.strided(u16, word_shape, 2, 1, "word_odd"), "u32", "word_odd_u32")
     odd_hi = b.binary("left_shift", odd, b.scalar("shift16", 16, "u32"), word_shape, "u32", "word_odd_hi")
-    words = b.binary("bitwise_or", even, odd_hi, word_shape, "u32", "words")
+    words_u32 = b.binary("bitwise_or", even, odd_hi, word_shape, "u32", "words")
 
     shape = (*lead, kt, nt, 256)
     step = placeholder(len(lead) + 2)
-    modulus = 256 * K
-    # Adding one full modulus before ``%`` makes the dividend non-negative
-    # for every K/step, so Python evaluation and rendered C agree exactly.
-    start = ((step + 1) * K - 16 + modulus) % modulus
+    # Step ``i``'s window ends at bit ``(i + 1) * pair // 2``. Adding one full modulus before ``%`` makes
+    # the dividend non-negative for every rate and step, so Python evaluation and rendered C agree exactly.
+    end = BinaryExpression("//", (step + 1) * pair, Literal(2, "int")) if half else (step + 1) * K
+    start = (end - 16 + modulus) % modulus
     word_idx = BinaryExpression("//", start, Literal(32, "int"))
-    next_idx = (word_idx + 1) % (8 * K)
+    next_idx = (word_idx + 1) % words
     leading = tuple(placeholder(i) for i in range(len(lead) + 2))
-    lo = b.indexed(words, shape, leading + (word_idx,), "window_lo")
-    hi = b.indexed(words, shape, leading + (next_idx,), "window_hi")
+    lo = b.indexed(words_u32, shape, leading + (word_idx,), "window_lo")
+    hi = b.indexed(words_u32, shape, leading + (next_idx,), "window_hi")
 
-    # The same ``start`` as the word index reads: step ``i``'s window begins at bit ``(i + 1) * K - 16 + modulus``.
-    start = b.range(256, "shift_start", start=K - 16 + modulus, step=K)
+    # The same ``start`` as the word index reads.
+    if half:
+        doubled = b.range(256, "shift_start_pairs", start=pair + 2 * (modulus - 16), step=pair)
+        start = b.binary("right_shift", doubled, b.scalar("shift_halve", 1, "i32"), (256,), "i32", "shift_start")
+    else:
+        start = b.range(256, "shift_start", start=K - 16 + modulus, step=K)
     intra = b.binary("remainder", start, b.scalar("shift_word", 32, "i32"), (256,), "i32", "shift_intra")
     shift = b.binary("subtract", b.scalar("shift_top", 48, "i32"), intra, (256,), "i32", "window_shift")
     lo64, hi64 = b.cast(lo, "u64", "window_lo_u64"), b.cast(hi, "u64", "window_hi_u64")
@@ -324,7 +332,7 @@ def spell_factored_linear(
             raise ValueError(f"coded linear {weight_name}: bias must be f16/f32[{n}], got {bias_node.output.dtype.name}{bias_shape}")
 
     b = _Builder(graph, weight_name)
-    windows, kt, nt = _unpack_windows(b, codes)
+    windows, kt, nt = _unpack_windows(b, codes, cb)
     core = _tile_order(b, _codebook(b, windows, cb, (*lead, kt, nt, 256)), kt, nt, lead)
     factor = _hadamard(b)
     # A stacked channel vector scales its own weight's activation row: one more axis to broadcast over.
