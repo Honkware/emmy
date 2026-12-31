@@ -81,8 +81,12 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
   the picks. The routed path runs only the experts a row picked, but cannot be captured. Measure both on a card.
 - A first boot compiles a program set per profile, 19 here (entry 1).
 - Paging the experts of such a layer is refused.
-- This model still does not load: entries 10 and 11. If entry 10 gives the coded experts a `slots_sum`, that program
-  sums its own picks and cannot be split by profile; a mixed layer needs the form that returns the partials.
+- On this architecture a layer of one rate runs the slot program that sums its own picks. A rate profile holds only
+  some of the picks, so it runs the form that returns their partials, in a shape group of its own. Checked on CPU: a
+  synthetic model with a layer of each kind matches the decoded weights through the fixed slots.
+- Open: that partials program has no serving twin. The one-row slot twin of this architecture is the summed form alone,
+  so a golden filled from the twins misses the slot kernels of every mixed layer, and a boot picks them unmeasured.
+- This model still cannot be served: entry 15.
 
 ### 12a. The packed EXL3 head has no serving twin
 

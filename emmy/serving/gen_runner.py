@@ -1649,7 +1649,7 @@ class EmmyGenRunner:
         expert_groups: dict[tuple, int] = {}  # shape key → group index
         moe_top_k = int(getattr(text_config, "num_experts_per_tok", 0) or 0)
 
-        def _build_expert_group(g, experts, einputs, expert_w, expert_fmt, trellis, has_bias, transposed, layer):
+        def _build_expert_group(g, experts, einputs, expert_w, expert_fmt, trellis, has_bias, transposed, sums_picks, layer):
             """Compile one expert SHAPE GROUP's whole program set: the symbolic any-width
             program, the static decode-bucket / M=1 / M=256 twins, and the fixed-slot program over
             the E-stacked expert tensors. Returns the tier dict every layer of this group
@@ -1822,14 +1822,13 @@ class EmmyGenRunner:
                     # One row's k picks; on experts sliced across ranks (resident, in the ``F.linear`` form) also
                     # several rows at once, each against its own picks, at every slot width up to the decode bucket: a
                     # decode step of several tokens then runs one launch set, of the narrowest program that holds it,
-                    # instead of one per row. A Qwen4Exp program of up to ``SUMMED_SLOT_ROWS`` rows also takes the
-                    # router's scores and the shared expert's output and returns the layer's routed sum
-                    # (``ExpertFFN.slots_sum``).
+                    # instead of one per row. Where the group ``sums_picks``, a program of up to ``SUMMED_SLOT_ROWS``
+                    # rows also takes the router's scores and the shared expert's output and returns the layer's
+                    # routed sum (``ExpertFFN.slots_sum``).
                     sliced = expert_slices > 1 and paging is None and not transposed
                     widths = (1, *slot_widths(decode_bucket or 0)) if sliced else (1,)
-                    qwen4_exp = getattr(text_config, "model_type", None) == "qwen4_exp_text"
                     for rows in widths:
-                        summed = qwen4_exp and rows <= SUMMED_SLOT_ROWS
+                        summed = sums_picks and rows <= SUMMED_SLOT_ROWS
                         wrapper = build_moe_slots_wrapper(expert_w, "slots_sum" if summed else "slots")
                         name = pre + ("slots" if rows == 1 else f"slots{rows}")
                         picks = (moe_top_k,) if rows == 1 else (rows, moe_top_k)
@@ -2042,6 +2041,9 @@ class EmmyGenRunner:
             # Every per-expert tensor's per-layer shape (plus the codebook ids on the EXL3
             # path) is in the key: the shared program bakes the CODES shape too, and EXL3's
             # mixed allocation lets K vary per layer, and per expert inside one.
+            # A Qwen4Exp slot program sums its own picks, but a rate profile holds only some of them: its program
+            # returns their partials, so it shares no group with a layer of its rates throughout.
+            sums_picks = getattr(text_config, "model_type", None) == "qwen4_exp_text" and not profiles
             for members, inputs in stacks:
                 shape_key = (
                     tuple(sorted((n, tuple(t.shape[1:]), str(t.dtype)) for n, t in inputs.items())),
@@ -2049,11 +2051,14 @@ class EmmyGenRunner:
                     act_tag,
                     transposed,
                     has_bias,
+                    sums_picks,
                 )
                 g = expert_groups.get(shape_key)
                 if g is None:
                     g = expert_groups[shape_key] = len(expert_tiers)
-                    expert_tiers.append(_build_expert_group(g, experts, inputs, expert_w, expert_fmt, trellis, has_bias, transposed, i))
+                    expert_tiers.append(
+                        _build_expert_group(g, experts, inputs, expert_w, expert_fmt, trellis, has_bias, transposed, sums_picks, i)
+                    )
                 stack = {"inputs": inputs, "group": g}
                 if members is None:
                     moe_meta[-1] |= stack

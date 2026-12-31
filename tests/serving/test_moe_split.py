@@ -1145,23 +1145,15 @@ def test_load_quantized_split_keeps_exl3_experts_coded(tmp_path):
 _MIXED_RATES = [(2, 2, 2.5), (2.5, 2.5, 2), (2, 2, 2.5), (3, 3, 2.5)]
 
 
-def _mixed_rate_runner(tmp_path, monkeypatch):
-    """The generative runner over a checkpoint whose experts differ in rate inside one layer, its programs traced and
-    spelled as serving compiles them and run on the NumPy backend in place of the card. Returns it with the split
-    load's store and the decoded reference weights."""
+def _host_runner(monkeypatch, model, store):
+    """The generative runner over a split load, its programs traced and spelled as serving compiles them and run on
+    the NumPy backend in place of the card."""
     import torch
-    import transformers
 
     from emmy.compiler.backend.numpy import NumpyBackend
     from emmy.compiler.loader.binder import bind_constants
     from emmy.compiler.loader.quant import spell_trellis_inputs
-    from emmy.compiler.trace.huggingface import load_quantized_split
     from emmy.serving import gen_runner, roofline
-
-    cfg = _tiny_glm4_moe_config(transformers)
-    torch.manual_seed(0)
-    ref = _exl3_moe_checkpoint(tmp_path, cfg, expert_rates=_MIXED_RATES)
-    model, store = load_quantized_split(tmp_path, torch.float16)
 
     class Program:
         def __init__(self, graph):
@@ -1195,11 +1187,50 @@ def _mixed_rate_runner(tmp_path, monkeypatch):
         return torch.cat(outputs), torch.arange(len(outputs))
 
     def run_slots(slots, xn, scores, shared):
-        runner._slot_partials.copy_(slots({"x": xn, "sel": runner._slot_sel}))
+        inputs = {"x": xn, "sel": runner._slot_sel}
+        if "scores" in slots.graph.inputs:
+            return slots(slots.stacks | inputs | {"scores": scores, "shared": shared})
+        runner._slot_partials.copy_(slots(slots.stacks | inputs))
 
     monkeypatch.setattr(runner, "_launch_experts", launch)
     monkeypatch.setattr(runner, "_run_slots", run_slots)
-    return runner, store, ref, cfg
+    return runner
+
+
+def _mixed_rate_runner(tmp_path, monkeypatch):
+    """The host runner over a checkpoint whose experts differ in rate inside one layer. Returns it with the split
+    load's store and the decoded reference weights."""
+    import torch
+    import transformers
+
+    from emmy.compiler.trace.huggingface import load_quantized_split
+
+    cfg = _tiny_glm4_moe_config(transformers)
+    torch.manual_seed(0)
+    ref = _exl3_moe_checkpoint(tmp_path, cfg, expert_rates=_MIXED_RATES)
+    model, store = load_quantized_split(tmp_path, torch.float16)
+    return _host_runner(monkeypatch, model, store), store, ref, cfg
+
+
+def _lend_slot_stacks(runner, moe, num_experts, top_k, hidden):
+    """Give a layer its fixed-slot programs over its own stacks, as ``_ensure_device`` does on the card."""
+    import torch
+
+    from emmy.serving.gen_runner import _expert_stacks
+
+    def at_every_expert(stack):
+        """A profile's stack at the every-expert length its program was compiled for, the channel vectors past the
+        profile's own experts NaN: a pick that read one would show."""
+        rest = torch.full((num_experts - len(stack), *stack.shape[1:]), float("nan") if stack.is_floating_point() else 0)
+        return torch.cat([stack, rest.to(stack.dtype)])
+
+    for stack in _expert_stacks(moe):
+        slots = runner._expert_tiers[stack["group"]]["slots"]["plan"]
+        assert slots.nodes["w_down"].output.shape[0].as_static() == num_experts
+        stack["slots"] = runner._program(slots)
+        stack["slots"].stacks = {n: at_every_expert(t) for n, t in stack["inputs"].items()}
+    runner._slot_sel = torch.zeros(top_k, dtype=torch.int64)
+    runner._slot_partials = torch.empty(top_k, hidden, dtype=torch.float16)
 
 
 def test_a_layer_whose_experts_differ_in_rate_serves_each_expert_at_its_own(tmp_path, monkeypatch):
@@ -1243,23 +1274,68 @@ def test_a_layer_whose_experts_differ_in_rate_serves_each_expert_at_its_own(tmp_
     routed = runner._moe_combine(moe, xn)
     torch.testing.assert_close(routed.float(), expected, **tolerance)
 
-    def at_every_expert(stack):
-        """A profile's stack at the every-expert length its program was compiled for, the channel vectors past the
-        profile's own experts NaN: a pick that read one would show."""
-        rest = torch.full((cfg.n_routed_experts - len(stack), *stack.shape[1:]), float("nan") if stack.is_floating_point() else 0)
-        return torch.cat([stack, rest.to(stack.dtype)])
-
-    for profile in moe["profiles"]:
-        slots = runner._expert_tiers[profile["group"]]["slots"]["plan"]
-        assert slots.nodes["w_down"].output.shape[0].as_static() == cfg.n_routed_experts
-        program, stacks = runner._program(slots), {n: at_every_expert(t) for n, t in profile["inputs"].items()}
-        profile["slots"] = lambda inputs, program=program, stacks=stacks: program(inputs | stacks)
-    runner._slot_sel = torch.zeros(2, dtype=torch.int64)
-    runner._slot_partials = torch.empty(2, cfg.hidden_size, dtype=torch.float16)
+    _lend_slot_stacks(runner, moe, cfg.n_routed_experts, 2, cfg.hidden_size)
     for row in range(len(pairs)):
         monkeypatch.setattr(runner, "_route", lambda moe, x, token_ids, row=row: (scores[row : row + 1], indices[row : row + 1]))
         slot = runner._moe_combine_slots(moe, xn[row : row + 1])
         torch.testing.assert_close(slot.float(), expected[row : row + 1], **tolerance)
+
+
+def test_a_mixed_rate_layer_combines_its_own_partials_where_a_uniform_one_sums_its_picks(tmp_path, monkeypatch):
+    """A Qwen4Exp layer of one rate runs the slot program that sums its own picks. A rate profile holds only some of a
+    row's picks, so its program returns their partials, also where another layer holds the profile's rates throughout."""
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    pytest.importorskip("transformers.models.qwen4_exp")
+    import json
+
+    from safetensors.torch import save_file
+
+    from emmy.compiler.trace.huggingface import load_quantized_split
+    from tests.serving.helpers import QWEN4_EXP_TINY
+
+    torch.manual_seed(0)
+    text = QWEN4_EXP_TINY | {"num_hidden_layers": 2, "layer_types": ["linear_attention"] * 2, "ple_layer_ids": []}
+    vision = dict(depth=1, hidden_size=16, intermediate_size=32, num_heads=2, out_hidden_size=32)
+    cfg = transformers.Qwen4ExpConfig(text_config=text, vision_config=vision)
+    model = transformers.Qwen4ExpForConditionalGeneration(cfg).half()
+    tensors = {n: t.clone() for n, t in model.state_dict().items() if ".experts." not in n}
+    h, inter = text["hidden_size"], text["moe_intermediate_size"]
+    ref = {}
+    for layer, rates in enumerate(([_MIXED_RATES[0]] * 4, _MIXED_RATES)):
+        for e, expert_rates in enumerate(rates):
+            for proj, shape, rate in zip(("gate", "up", "down"), ((inter, h), (inter, h), (h, inter)), expert_rates, strict=True):
+                base = f"model.language_model.layers.{layer}.mlp.experts.{e}.{proj}_proj"
+                coded, decoded = exl3_linear_tensors(base, *shape, K=rate, cb=2)
+                tensors |= coded
+                ref[layer, e, proj] = torch.from_numpy(np.array(decoded)).float()
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+    (tmp_path / "config.json").write_text(json.dumps(cfg.to_dict() | {"quantization_config": {"quant_method": "exl3"}}, default=str))
+
+    runner = _host_runner(monkeypatch, *load_quantized_split(tmp_path, torch.float16, hosted_by_engine=True))
+    uniform, mixed = runner._moe
+    assert "profiles" not in uniform and [p["experts"] for p in mixed["profiles"]] == [[0, 2], [1], [3]]
+
+    def sums(stack):
+        return "scores" in runner._expert_tiers[stack["group"]]["slots"]["plan"].inputs
+
+    assert sums(uniform) and not any(sums(p) for p in mixed["profiles"])
+
+    def expert(layer, e, x):
+        gate, up, down = (ref[layer, e, proj] for proj in ("gate", "up", "down"))
+        return down @ (torch.nn.functional.silu(gate @ x) * (up @ x))
+
+    pairs = [(a, b) for a in range(4) for b in range(4) if a != b]
+    xn, shared = (torch.randn(len(pairs), h, dtype=torch.float16) for _ in range(2))
+    scores = torch.rand(len(pairs), 2, dtype=torch.float16)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(runner, "_route", lambda moe, x, token_ids: (scores, torch.tensor(pairs)))
+    for layer, moe in enumerate(runner._moe):
+        _lend_slot_stacks(runner, moe, 4, 2, h)
+        rows = zip(scores.float(), pairs, xn.float(), shared.float(), strict=True)
+        expected = torch.stack([s + sum(w * expert(layer, e, x) for w, e in zip(row, picks, strict=True)) for row, picks, x, s in rows])
+        routed = runner._moe_combine_slots(moe, xn, shared=shared)
+        torch.testing.assert_close(routed.float(), expected, rtol=1e-2, atol=1e-2 * float(expected.abs().max()))
 
 
 def test_a_slots_plan_asks_for_the_memory_of_the_stack_it_reads():

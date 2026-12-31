@@ -627,8 +627,10 @@ contract lives in [native/ARCHITECTURE.md](native/ARCHITECTURE.md); vLLM remains
   picks and keeps each pick's partial from the profile that holds its expert, so the launch set stays fixed and the
   step stays capture-legal; it costs one slot program per profile of the layer. A slot program is compiled once per
   profile, for a stack of every expert, and each layer lends it the shorter stack it holds (`_slots_plan_over`): a pick
-  is the only expert index a kernel reads. A layer of one rate runs as before. Such a layer cannot be paged: a boot
-  whose `EMMY_GEN_EXPERTS_GPU` budget is below the expert count is refused.
+  is the only expert index a kernel reads. A layer of one rate runs as before. A Qwen4Exp layer of one rate runs the
+  slot program that sums its picks (`slots_sum`); a profile holds only some of the picks, so it always runs the form
+  that returns their partials, in a shape group apart from a layer that has its rates throughout. A layer whose experts
+  differ in rate cannot be paged: a boot whose `EMMY_GEN_EXPERTS_GPU` budget is below the expert count is refused.
 
   **EXL3 trunk.** Serving always requests the coded trunk from `load_quantized_split`; placeholder
   module parameters are never read. Birth-time spelling re-sources the traced constants from the
