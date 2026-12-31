@@ -344,6 +344,12 @@ packed-window extraction, computed codebooks, tile ordering, and the block Hadam
 Checkpoint discovery, sibling pairing, codebook markers, and allocation metadata remain in
 `loader/quant.py` and `loader/safetensors.py`.
 
+A coded weight's rate K, in bits per weight, is read from its own trellis: each 16x16 weight tile is `16*K` int16
+words. K is a whole number from 1 to 8, or one of the half rates 1.5, 2.5 and 3.5, which only the `mul1` codebook
+has; at a half rate the steps take `K - 0.5` and `K + 0.5` fresh bits in turn. Any other width, or a half rate under
+another codebook, is an error. Layers of one checkpoint may differ in K, so a model's advertised rate (3.25, say) is
+an average over them.
+
 At graph birth, `spell_trellis_constants` replaces each coded weight together with its sole
 `LinearOp` consumer. `loader/trellis.py` emits the factorized contraction directly: ordinary
 ranges, casts/bitcasts, integer algebra, gathers/index maps, layouts, and matmuls. The packed decode
