@@ -535,6 +535,30 @@ def test_quantized_architecture_loader_does_not_trust_other_value_errors(monkeyp
     assert calls == [("broken-model", {})]
 
 
+def test_a_config_under_an_architectures_release_name_loads_as_the_known_type(tmp_path):
+    """Qwen4 is published as ``qwen4_moe``, the ``qwen4_exp`` this Transformers knows with other config defaults: every
+    field the file states is kept, and one it leaves out takes the release's default."""
+    import json
+
+    pytest.importorskip("transformers.models.qwen4_exp")
+
+    from emmy.compiler.trace.huggingface import _auto_config_from_pretrained
+
+    text = {"model_type": "qwen4_moe_text", "num_hidden_layers": 4, "hidden_size": 64, "indexer_budget": 1024}
+    vision = {"model_type": "qwen4_moe_vision", "depth": 1}
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe", "text_config": text, "vision_config": vision}))
+    config = _auto_config_from_pretrained(tmp_path)
+    assert (config.model_type, config.text_config.model_type, config.vision_config.model_type) == (
+        "qwen4_exp", "qwen4_exp_text", "qwen4_exp_vision",
+    )  # fmt: skip
+    assert (config.text_config.hidden_size, config.text_config.indexer_budget) == (64, 1024)
+    assert (config.text_config.indexer_n_heads, config.text_config.indexer_head_dim, config.vision_config.out_hidden_size) == (4, 256, 2048)
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "no_such_type"}))
+    with pytest.raises(ValueError, match="no_such_type"):
+        _auto_config_from_pretrained(tmp_path)
+
+
 def test_quantized_twin_constructs_directly_in_trace_dtype(monkeypatch, tmp_path):
     """Large quantized twins must never allocate an fp32 model before converting it.
 

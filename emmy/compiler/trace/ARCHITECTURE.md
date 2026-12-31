@@ -210,7 +210,9 @@ an `AutoModel` trunk yields hidden states instead of logits (the serving plugin'
   a model needs them (`tests/serving/test_moe_split.py`).
   `split_gate_up=True` selects a third form, `expert(x, w_gate, w_up, w_down)` — the EXL3 shape. There each
   coded linear carries its own input-side channel vector, so the merged gate_up weight has no single
-  input-side channel vector and the merged spelling would only add a concat the chunk split undoes.
+  input-side channel vector and the merged spelling would only add a concat the chunk split undoes. It takes the
+  hyper-connection seam below like the merged form, `slots_sum` included, and refuses clamped experts (DeepSeek V4),
+  whose clamp it does not spell.
   A model's `routed_scaling_factor` ordinarily multiplies only the routed expert result before that shared-expert
   addition. An architecture may mark the factor as folded into router weights when fp16 partials cannot carry it.
   Laguna's optional softplus `g_proj` attention gate is likewise retained in both dense and MoE post-attention

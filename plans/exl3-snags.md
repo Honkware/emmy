@@ -84,18 +84,6 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
 - This model still does not load: entries 10 and 11. If entry 10 gives the coded experts a `slots_sum`, that program
   sums its own picks and cannot be split by profile; a mixed layer needs the form that returns the partials.
 
-### 10. A coded trunk has no form for the hyper-connection seam
-
-- `build_moe_split_wrapper` raises `the hyper-connection seam has no coded-trunk or float32-residual form` for any
-  EXL3 checkpoint of that architecture, also where the weights the seam compiles are stored dense, as here.
-- The EXL3 form of the expert module has no `slots_sum`, which the summed slot program of that architecture asks for.
-- Both read from the code and met when building twins for the model in entry 9; the full load was not run.
-
-### 11. A checkpoint may name an architecture Transformers does not know
-
-- The model in entry 9 declares `model_type: qwen4_moe`. Transformers 5.19 knows the same module names as
-  `qwen4_exp`. The check here ran on a copy of the config with the type renamed, equivalence assumed from the names.
-
 ### 12a. The packed EXL3 head has no serving twin
 
 - A golden records twins, and the head program is not one, so a golden cannot cover the packed head. A boot under
@@ -112,6 +100,14 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
 
 - `test_laguna_coded_expert_inputs_are_spelled_per_allocation_profile` is skipped with `global greedy ranking still
   traverses the full coded-expert schedule space`. It is the cost of entry 1, seen on the expert program.
+
+### 15. A coded mixer has no reader in the hyper-connection serving path
+
+- In serving, the 1Cat fork's modules run this architecture's attention, Gated DeltaNet and n-gram layer. The model in
+  entry 9 stores their projections and the n-gram table as EXL3 codes, and nothing in Emmy decodes those for the fork.
+- So the twins of entries 10 and 11 can be built, but the model cannot be served yet, apart from entry 9 as well.
+- Read from the code. No boot was tried: it needs the fork, a card and the full weights.
+- Its multi-token-prediction head is coded too and is not in the allocation file, so it has no twins.
 
 ## Fixed on this branch
 
@@ -130,6 +126,27 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
 - The loading tests for this need vLLM, which `make setup` does not install, so they are skipped in a default
   environment. They were run here in a separate environment with vLLM 0.23.
 
+### 10. An EXL3 checkpoint could not take the hyper-connection seam
+
+- `build_moe_split_wrapper` refused every EXL3 checkpoint of that architecture, also where the seam's own weights are
+  stored dense, and the EXL3 form of the expert module had no `slots_sum`.
+- The seam's `pre` and `post` do not depend on how the experts are stored, so the EXL3 form now takes them, and it has
+  `slots_sum`. DeepSeek V4 is still refused: its experts clamp, and the EXL3 form has no clamp.
+- On the config and allocation file of the model in entry 9, 97 twins are built and validate. On CPU the summed slot
+  twin over eight real experts of layer 0 is within 8.4e-4 (relative) of the decoded experts.
+- Not checked: the compiled kernels, a card, and a file that codes the shared expert.
+
+### 11. A checkpoint named an architecture Transformers does not know
+
+- The model in entry 9 declares `model_type: qwen4_moe`; Transformers 5.19, the pinned version, knows `qwen4_exp`.
+- They are the same architecture. Transformers' own `qwen4_moe` classes subclass the `qwen4_exp` ones and change only
+  config defaults, and exllamav3 1.7.6 says the same. By the file's headers, all 1226 trunk tensors stored dense or as
+  a coded linear match the `qwen4_exp` module tree in name and shape.
+- The config is now read as `qwen4_exp`, with the `qwen4_moe` defaults for what the file leaves out.
+- When the pin moves to a Transformers that knows `qwen4_moe`, the config will load under that name again and the
+  checks for `qwen4_exp_text` will not match. The twin test for the release name fails then.
+- `emmy serve` probes the config on its own path and still does not know the name; vLLM's own support was not checked.
+
 ### 13. Two expert profiles could share one twin name
 
 - A twin was named by the sorted set of its rates, so gate and up at 2.5 with down at 3 and gate and up at 3 with
@@ -145,7 +162,6 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
 - The loader now leaves the two untied where the file stores both and they differ, the rule Transformers' own
   loading applies.
 - The serving loader `load_quantized_split_twin` also ties weights and was not examined for this case.
-
 
 ## Environment, not Emmy
 

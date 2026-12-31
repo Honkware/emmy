@@ -1468,6 +1468,14 @@ def _picked_linear(x, weight, sel):
     return torch.matmul(_picked(weight, sel), x.view(x.shape[0], 1, -1, 1)).squeeze(-1)
 
 
+def _routed_sum(picks, scores, shared):
+    """A layer's routed sum in the program: each row's ``picks`` weighted by its router ``scores`` (in the model dtype)
+    and summed, plus the ``shared`` expert's output."""
+    import torch
+
+    return torch.matmul(scores.unsqueeze(-2), picks).reshape(shared.shape) + shared
+
+
 def build_mtp_prologue(norm, size: int, eps: float):
     """The prologue of a Qwen multi-token-prediction head: ``(embeds, hidden) -> fc(cat(norm(embeds), norm(hidden)))``,
     the token's embedding and the target's last hidden state, each normalized by its own ``norm(size, eps=eps)``,
@@ -1517,6 +1525,7 @@ def build_moe_split_wrapper(block, *, split_gate_up: bool = False, float32_resid
       (``index_select``, which reads a paged tensor page by page) and the projections batched over the
       picks, giving ``[k, H]`` — the serving runner's fixed-slot decode program. The ``F.linear`` forms also take
       a chunk, ``slots(x[T, H], sel[T, k], *stacked)``, every row's k experts at once, giving ``[T, k, H]``.
+      A form's ``slots_sum`` returns the layer's routed sum in place of the picks (:func:`_routed_sum`).
       ``split_gate_up`` takes gate and up as SEPARATE forward args instead
       (``expert(x, w_gate, w_up, w_down)``) — the EXL3 form, where each coded linear carries its
       own input-side channel vector, so the merged weight has no single basis to restore and the
@@ -1545,8 +1554,8 @@ def build_moe_split_wrapper(block, *, split_gate_up: bool = False, float32_resid
     expert_scaling_factor = 1.0 if routed_scale_folded else routed_scaling_factor
     if getattr(block, "pre_feedforward_layernorm", None) is not None:
         raise NotImplementedError("build_moe_split_wrapper: the Gemma 4-norm MoE block layout is not supported yet")
-    if hyper is not None and (float32_residual or split_gate_up):
-        raise NotImplementedError("build_moe_split_wrapper: the hyper-connection seam has no coded-trunk or float32-residual form")
+    if hyper is not None and float32_residual:
+        raise NotImplementedError("build_moe_split_wrapper: the hyper-connection seam has no float32-residual form")
     # A GDN block's mixer and residual are its state wrapper's (:func:`build_gdn_state_wrapper`); only the experts split.
     gdn = getattr(block, "linear_attn", None) is not None
     pre = hyper[0] if hyper is not None else None if gdn else _build_pre_wrapper(block, float32_residual=float32_residual)
@@ -1603,10 +1612,11 @@ def build_moe_split_wrapper(block, *, split_gate_up: bool = False, float32_resid
         )
 
     if split_gate_up:
-        if transposed or has_bias or act_fn is None:
+        limit = getattr(experts, "limit", None)
+        if transposed or has_bias or act_fn is None or limit is not None:
             raise NotImplementedError(
-                f"build_moe_split_wrapper: split gate/up experts need the F.linear, biasless, act_fn form "
-                f"(got transposed={transposed}, has_bias={has_bias}, act_fn={act_fn})"
+                f"build_moe_split_wrapper: split gate/up experts need the F.linear, biasless, unclamped act_fn form "
+                f"(got transposed={transposed}, has_bias={has_bias}, act_fn={act_fn}, limit={limit})"
             )
 
         class ExpertFFN(nn.Module):
@@ -1627,6 +1637,9 @@ def build_moe_split_wrapper(block, *, split_gate_up: bool = False, float32_resid
                 up = _picked_linear(x, w_up, sel)
                 output = torch.matmul(_picked(w_down, sel), (self.act_fn(gate) * up).unsqueeze(-1)).squeeze(-1)
                 return output if expert_scaling_factor == 1.0 else output * expert_scaling_factor
+
+            def slots_sum(self, x, sel, scores, shared, w_gate, w_up, w_down):
+                return _routed_sum(self.slots(x, sel, w_gate, w_up, w_down), scores, shared)
 
     elif transposed and has_bias and clamped:
         alpha, limit = float(experts.alpha), float(experts.limit)
@@ -1679,10 +1692,7 @@ def build_moe_split_wrapper(block, *, split_gate_up: bool = False, float32_resid
                 return torch.matmul(_picked(w_down, sel), hidden.unsqueeze(-1)).squeeze(-1) * expert_scaling_factor
 
             def slots_sum(self, x, sel, scores, shared, w_gate_up, w_down):
-                # Each row's picks weighted by its router scores (in the model dtype) and summed, plus the shared
-                # expert's output: the layer's routed sum, in the program.
-                picks = self.slots(x, sel, w_gate_up, w_down)
-                return torch.matmul(scores.unsqueeze(-2), picks).reshape(shared.shape) + shared
+                return _routed_sum(self.slots(x, sel, w_gate_up, w_down), scores, shared)
 
             def blocks(self, x, sel, w_gate_up, w_down):
                 gate, up = torch.matmul(x, _picked(w_gate_up, sel).transpose(-1, -2)).chunk(2, dim=-1)
@@ -2000,6 +2010,39 @@ _EXL3_EXPERT_LEAF = {"trellis": "", "suh": "_suh", "svh": "_svh"}
 _PER_EXPERT_LEAF = {"weight": "", "weight_scale_inv": "_scale", "weight_scale": "_scale", "weight_scale_2": "_scale_2"}
 
 
+#: Architectures published under a name the pinned Transformers does not know, each the known config class beside it with
+#: other defaults. Transformers' later ``qwen4_moe`` classes are the ``qwen4_exp`` ones, but for these defaults.
+_RELEASED_AS = {
+    "qwen4_moe": ("Qwen4ExpConfig", {}),
+    "qwen4_moe_text": (
+        "Qwen4ExpTextConfig",
+        {"indexer_n_heads": 4, "indexer_kv_heads": 1, "indexer_head_dim": 256, "indexer_budget": 2048, "indexer_compress_ratio": 4},
+    ),
+    "qwen4_moe_vision": ("Qwen4ExpVisionConfig", {"out_hidden_size": 2048}),
+}
+
+
+def auto_config(model, **kwargs):
+    """``AutoConfig.from_pretrained``, which also loads an architecture under its release name (:data:`_RELEASED_AS`)
+    as the class Transformers has for it."""
+    import transformers  # noqa: PLC0415
+
+    try:
+        return transformers.AutoConfig.from_pretrained(model, **kwargs)
+    except ValueError as e:
+        if not any(f"`{name}`" in str(e) for name in _RELEASED_AS):
+            raise
+
+    def known(config: dict) -> dict:
+        config = {key: known(value) if isinstance(value, dict) else value for key, value in config.items()}
+        if (released := _RELEASED_AS.get(config.get("model_type"))) is None:
+            return config
+        return {**released[1], **config, "model_type": getattr(transformers, released[0]).model_type}
+
+    config, _ = transformers.PreTrainedConfig.get_config_dict(model, **kwargs)
+    return getattr(transformers, _RELEASED_AS[config["model_type"]][0]).from_dict(known(config))
+
+
 def _auto_config_from_pretrained(model_dir, **kwargs):
     """Load an architecture config, trusting repository code only when required.
 
@@ -2018,7 +2061,7 @@ def _auto_config_from_pretrained(model_dir, **kwargs):
     from transformers import AutoConfig  # noqa: PLC0415
 
     try:
-        config = AutoConfig.from_pretrained(model_dir, **kwargs)
+        config = auto_config(model_dir, **kwargs)
     except ValueError as e:
         if "trust_remote_code" not in str(e):
             raise
@@ -2967,7 +3010,7 @@ def load_architecture_trace_twin(model_id_or_path, dtype, layer: int, *, revisio
 
     config_kwargs = {} if revision is None else {"revision": revision}
     try:
-        config = AutoConfig.from_pretrained(model_id_or_path, **config_kwargs)
+        config = auto_config(model_id_or_path, **config_kwargs)
     except ValueError as exc:
         if "trust_remote_code" not in str(exc):
             raise

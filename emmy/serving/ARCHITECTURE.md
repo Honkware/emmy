@@ -210,7 +210,10 @@ contract lives in [native/ARCHITECTURE.md](native/ARCHITECTURE.md); vLLM remains
   `pre` emits the attention-site gated residual's mixed input, which the fork's Gated DeltaNet or sparse-attention
   sublayer consumes, and `post` injects that sublayer's output, runs the MLP-site gated residual and places the gated
   shared expert on the streams, returning the same three tensors. The n-gram PLE on layer 2 adds to the carrier ahead
-  of `pre`, outside the twins, so every layer folds into the one profile.
+  of `pre`, outside the twins, so every layer folds into the one profile. An EXL3 checkpoint of it that stores the
+  gated residuals and the shared expert dense keeps `pre` and `post` as traced, and its expert twins are coded. Qwen4
+  publishes the same architecture as `qwen4_moe`; `auto_config` in `compiler/trace/huggingface.py` reads its config as
+  `qwen4_exp`.
   For EXL3 checkpoints the loader-only allocation inventory supplies exact sibling shapes and
   provenance; `loader/trellis.py` spells those weights as generic tensor algebra before capture.
   Distinct allocation profiles may still produce distinct inventory rows, but no checkpoint-specific

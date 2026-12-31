@@ -132,3 +132,16 @@ def test_classic_carve_rejects_hyper_connection_block():
     _cfg, model = _random_model(transformers, torch)
     with pytest.raises(NotImplementedError, match="hyper-connection"):
         build_attention_split_wrapper(model.model.layers[0])
+
+
+def test_clamped_experts_have_no_separate_gate_up_form():
+    """The EXL3 expert form does not clamp its SwiGLU branches, and DeepSeek V4's experts do: the split is refused, not
+    built without the clamp."""
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+
+    from emmy.compiler.trace.huggingface import build_moe_split_wrapper
+
+    _cfg, model = _random_model(transformers, torch)
+    with pytest.raises(NotImplementedError, match="limit=10.0"):
+        build_moe_split_wrapper(model.model.layers[1], split_gate_up=True)

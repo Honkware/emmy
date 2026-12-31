@@ -55,8 +55,9 @@ def _mixer_output(torch, model, block, pre, t):
     return ref, carrier, mixer_out.squeeze(0)
 
 
+@pytest.mark.parametrize("split_gate_up", [False, True])  # merged gate/up weight, and the EXL3 form's separate two
 @pytest.mark.parametrize("layer_idx", [0, 1, 3])  # Gated DeltaNet, Gated DeltaNet + n-gram PLE, sparse attention
-def test_gated_residual_split_matches_eager_layer(layer_idx):
+def test_gated_residual_split_matches_eager_layer(layer_idx, split_gate_up):
     torch = pytest.importorskip("torch")
     pytest.importorskip("transformers.models.qwen4_exp")
 
@@ -68,8 +69,9 @@ def test_gated_residual_split_matches_eager_layer(layer_idx):
     t, h, hc = 12, model.config.hidden_size, model.config.hc_count
     assert hyper_connection_seam(block) == (hc * h, h)
 
-    pre, post, expert = build_moe_split_wrapper(block)
+    pre, post, expert = build_moe_split_wrapper(block, split_gate_up=split_gate_up)
     gate, experts = moe_block_parts(block.mlp)
+    gate_up = experts.gate_up_proj.chunk(2, dim=1) if split_gate_up else (experts.gate_up_proj,)
     with torch.no_grad():
         ref, carrier, mixer_out = _mixer_output(torch, model, block, pre, t)
         mixed, xn, mix, shared = post(mixer_out, carrier)
@@ -77,9 +79,13 @@ def test_gated_residual_split_matches_eager_layer(layer_idx):
         routed = shared + combine_routed_experts(
             xn,
             gate(xn),
-            per_expert(lambda e, rows: expert(rows, experts.gate_up_proj[e], experts.down_proj[e])),
+            per_expert(lambda e, rows: expert(rows, *(w[e] for w in gate_up), experts.down_proj[e])),
             num_experts=experts.gate_up_proj.shape[0],
         )
+        # The summed slot program gives each row the same routed sum.
+        *_, scores, picks = gate(xn)
+        summed = [expert.slots_sum(xn[i : i + 1], picks[i], scores[i], shared[i : i + 1], *gate_up, experts.down_proj) for i in range(t)]
+        torch.testing.assert_close(torch.cat(summed), routed, atol=1e-5, rtol=1e-5)
         got = place_routed_streams(mixed, routed, mix)
         into = torch.full_like(mixed, float("nan"))
         assert place_routed_streams(mixed, routed, mix, out=into).data_ptr() == into.data_ptr()

@@ -324,7 +324,7 @@ def capture_twin_graphs(
     pages than the table's on the device, ``EMMY_GEN_EMBED_GPU``) adds its gather (``embed-sym``). ``images`` adds the
     vision tower's programs (``tower256-pre``; :func:`~emmy.serving.vision_tower.tower_twins`)."""
     import torch  # noqa: PLC0415
-    from transformers import AutoConfig, AutoModel  # noqa: PLC0415
+    from transformers import AutoModel  # noqa: PLC0415
 
     from emmy.compiler.loader.quant import (  # noqa: PLC0415
         declared_quantization,
@@ -337,6 +337,7 @@ def capture_twin_graphs(
     from emmy.compiler.loader.safetensors import split_revision  # noqa: PLC0415
     from emmy.compiler.trace.huggingface import (
         # noqa: PLC0415,
+        auto_config,
         build_attention_split_wrapper,
         build_gdn_state_wrapper,
         build_moe_slots_wrapper,
@@ -351,7 +352,7 @@ def capture_twin_graphs(
     from emmy.serving.gen_runner import EMBED_PAGE_ROWS, embed_gather_graph, query_key_graph, trace_split  # noqa: PLC0415
 
     model, revision = split_revision(model)
-    cfg = AutoConfig.from_pretrained(model, revision=revision)
+    cfg = auto_config(model, revision=revision)
     text = getattr(cfg, "text_config", cfg)
     if lora_rank is not None and (lora_rank < 1 or getattr(text, "model_type", None) != "llama"):
         raise ValueError("LoRA serving twins require a positive rank and a Llama checkpoint")

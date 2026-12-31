@@ -522,6 +522,65 @@ def test_qwen4_exp_nvfp4_expert_twins_bind_packed_trios_without_fetching_the_che
     }  # fmt: skip
 
 
+@pytest.mark.parametrize("released", [False, True])
+def test_qwen4_exp_exl3_expert_twins_beside_a_dense_seam(tmp_path, released):
+    """An EXL3 Qwen4Exp that codes its routed experts and leaves the gated residuals and the shared expert dense: the
+    trunk twins stay as traced, and the expert twins take each projection's codes and channel vectors, the one-row
+    slot program summing its picks with the shared expert's output. ``released``: the config names the architecture
+    ``qwen4_moe``, as the published checkpoints do."""
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    pytest.importorskip("transformers.models.qwen4_exp")
+
+    from emmy.compiler.backend.numpy import NumpyBackend
+    from emmy.compiler.loader.binder import bind_constants
+    from emmy.serving.twins import capture_twin_graphs
+    from tests.serving.helpers import QWEN4_EXP_TINY
+    from tests.support.checkpoints import exl3_linear_tensors
+
+    vision = dict(depth=1, hidden_size=16, intermediate_size=32, num_heads=2, out_hidden_size=32)
+    transformers.Qwen4ExpConfig(
+        text_config=QWEN4_EXP_TINY, vision_config=vision, quantization_config={"quant_method": "exl3"}
+    ).save_pretrained(tmp_path)
+    if released:
+        path = tmp_path / "config.json"
+        path.write_text(path.read_text().replace("qwen4_exp", "qwen4_moe"))
+    h, inter, experts = 32, 16, 4
+    shapes = {"gate": (inter, h), "up": (inter, h), "down": (h, inter)}
+    bases = [
+        (f"model.language_model.layers.{i}.mlp.experts.{e}.{p}_proj", *shapes[p]) for i in range(4) for e in range(experts) for p in shapes
+    ]
+    storage = {base: _entry(base, n, k, 2) for base, n, k in bases}
+    (tmp_path / "quantization_config.json").write_text(json.dumps({"tensor_storage": storage}))
+
+    graphs = capture_twin_graphs(str(tmp_path), decode_bucket=4, prefill_bucket=0)
+    assert set(graphs) == {f"{half}{w}" for half in ("pre", "post") for w in ("4", "-sym")} | {
+        f"expert{w}@b2" for w in ("4", "-sym", "1", "256", "-slots")
+    } | {"qk-norm-rope-sym"}
+
+    slots = graphs["expert-slots@b2"]
+    assert slots.inputs[:7] == ["x", "sel", "scores", "shared", "w_gate", "w_up", "w_down"]
+    assert [tuple(slots.nodes[o].output.shape) for o in slots.outputs] == [(1, h)]
+    rng = np.random.default_rng(0)
+    feed = bind_constants(slots, {})
+    feed["x"], feed["shared"] = (rng.standard_normal((1, h)).astype(np.float16) for _ in range(2))
+    feed["sel"], feed["scores"] = np.array([3, 1]), np.array([0.75, 0.25], dtype=np.float16)
+    decoded = {}
+    for p, (n, k) in shapes.items():
+        coded, refs = zip(*(exl3_linear_tensors("w", n, k) for _ in range(experts)), strict=True)
+        decoded[p] = np.stack(refs).astype(np.float32)
+        for leaf, suffix in (("trellis", ""), ("suh", "_suh"), ("svh", "_svh")):
+            feed[f"w_{p}{suffix}"] = np.stack([c[f"w.{leaf}"].numpy() for c in coded])
+    x = feed["x"][0].astype(np.float32)
+    want = feed["shared"].astype(np.float32)
+    for e, score in zip(feed["sel"], feed["scores"], strict=True):
+        gate = decoded["gate"][e] @ x
+        want = want + score * (decoded["down"][e] @ (gate / (1 + np.exp(-gate)) * (decoded["up"][e] @ x)))
+    result, _ = NumpyBackend().run(slots, input_data=feed)
+    np.testing.assert_allclose(result.outputs[slots.outputs[0]], want, atol=5e-3)
+
+
 def test_qwen4_exp_query_key_twin_takes_a_ranks_heads(tmp_path, monkeypatch):
     """The sparse attention's query and key norms and rope trace at a rank's heads: six of the 24 query heads, each
     beside its gate, and one key and one value head of the two, which every rank of four holds. The program takes the
