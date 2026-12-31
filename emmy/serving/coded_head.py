@@ -34,10 +34,10 @@ class Exl3HeadSpec:
         hidden_size: int,
         vocab_size: int,
         tensor_parallel_size: int,
-        tied: bool,
     ) -> Exl3HeadSpec | None:
-        """Return the coded compiler-head contract, or ``None`` for the decoded fallback."""
-        if tied or tensor_parallel_size != 1:
+        """Return the coded compiler-head contract, or ``None`` for the decoded fallback. A file that stores a coded
+        head stores its embedding apart from it, so a config that ties the two does not decide."""
+        if tensor_parallel_size != 1:
             return None
         if "lm_head.mcg" in source and "lm_head.mul1" in source:
             raise ValueError("EXL3 coded lm_head carries both mcg and mul1 codebook markers")

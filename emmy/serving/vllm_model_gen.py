@@ -830,12 +830,12 @@ class EmmyGenModel(nn.Module, SupportsPP, SupportsMRoPE):
             hidden_size=config.hidden_size,
             vocab_size=config.vocab_size,
             tensor_parallel_size=vllm_config.parallel_config.tensor_parallel_size,
-            tied=getattr(config, "tie_word_embeddings", False),
         )
         if self._coded_head_source is not None:
             self._coded_head_spec = Exl3HeadSpec.from_source(self._coded_head_source, **head)
         elif self._is_last_rank and (qdir := nvfp4_head_dir(self._model_id)) is not None:
-            self._coded_head_spec = Nvfp4HeadSpec.from_config(dtype=_trunk_dtype_str(mc.dtype), checkpoint=qdir, **head)
+            tied = getattr(config, "tie_word_embeddings", False)
+            self._coded_head_spec = Nvfp4HeadSpec.from_config(dtype=_trunk_dtype_str(mc.dtype), checkpoint=qdir, tied=tied, **head)
         # The rows one step samples: every request's next token, and a verify step's draft tokens too.
         spec_decode = vllm_config.speculative_config
         draft = spec_decode.num_speculative_tokens if spec_decode is not None else 0
@@ -1365,6 +1365,8 @@ class EmmyGenModel(nn.Module, SupportsPP, SupportsMRoPE):
         coded = getattr(self, "_coded_head_source", None)
         if coded is None and is_last_rank and not hasattr(self, "_coded_head_source"):
             coded = _coded_lm_head_source(self._model_id)
+        # An EXL3 file that stores a coded head stores its embedding apart from it, whatever the config ties.
+        stored_head = coded is not None
         if coded is None and is_last_rank:
             coded = _nvfp4_lm_head_source(self._model_id)
         if coded is not None and coded_spec is not None:
@@ -1465,7 +1467,7 @@ class EmmyGenModel(nn.Module, SupportsPP, SupportsMRoPE):
         # the runner's own ~2 GiB folded device copy (uploaded eagerly at construction for the
         # profiling-order contract). The runner re-applies the gemma embed_scale at gather; the
         # shared table stays raw (the head must read it unscaled).
-        if tied and param.data.is_cuda:
+        if tied and not stored_head and param.data.is_cuda:
             self.runner.adopt_embed_table(param.data, scale=getattr(self.runner, "_embed_scale", 1.0))
         # RECLAIM, unconditionally: empty_cache RELEASES freed blocks back to
         # the driver, and vLLM's KV-cache sizing (which runs right after load) budgets

@@ -27,7 +27,6 @@ def test_coded_head_is_architecture_independent_and_keeps_logical_vocab():
         hidden_size=128,
         vocab_size=500,
         tensor_parallel_size=1,
-        tied=False,
     )
     assert spec == Exl3HeadSpec(bits=6, codebook=2, hidden_size=128, stored_vocab_size=512, vocab_size=500)
 
@@ -36,11 +35,10 @@ def test_coded_head_is_architecture_independent_and_keeps_logical_vocab():
     ("kwargs", "source"),
     [
         ({"tensor_parallel_size": 2}, _source()),
-        ({"tied": True}, _source()),
     ],
 )
 def test_unsupported_coded_head_keeps_decoded_fallback(kwargs, source):
-    base = dict(hidden_size=128, vocab_size=256, tensor_parallel_size=1, tied=False)
+    base = dict(hidden_size=128, vocab_size=256, tensor_parallel_size=1)
     assert Exl3HeadSpec.from_source(source, **(base | kwargs)) is None
 
 
@@ -57,7 +55,7 @@ def test_coded_head_is_spelled_under_every_codebook(cb, tmp_path):
 
     tensors, decoded = exl3_linear_tensors("lm_head", 256, 128, K=6, cb=cb)
     source = {name: tensor.numpy() for name, tensor in tensors.items()}
-    spec = Exl3HeadSpec.from_source(source, hidden_size=128, vocab_size=251, tensor_parallel_size=1, tied=False)
+    spec = Exl3HeadSpec.from_source(source, hidden_size=128, vocab_size=251, tensor_parallel_size=1)
     assert spec == Exl3HeadSpec(bits=6, codebook=cb, hidden_size=128, stored_vocab_size=256, vocab_size=251)
     head_graph(spec).validate()
 
@@ -81,7 +79,6 @@ def test_coded_head_rejects_ambiguous_marker_and_bad_storage():
             hidden_size=128,
             vocab_size=256,
             tensor_parallel_size=1,
-            tied=False,
         )
 
 
@@ -90,14 +87,14 @@ def test_half_rate_coded_head_is_spelled():
     the loader's tests hold the half-rate spelling to the decoded weight."""
     tensors, _decoded = exl3_linear_tensors("lm_head", 256, 128, K=2.5, cb=2)
     source = {name: tensor.numpy() for name, tensor in tensors.items()}
-    spec = Exl3HeadSpec.from_source(source, hidden_size=128, vocab_size=251, tensor_parallel_size=1, tied=False)
+    spec = Exl3HeadSpec.from_source(source, hidden_size=128, vocab_size=251, tensor_parallel_size=1)
     assert spec is not None and spec.bits == 2.5
     graph = head_graph(spec)
     graph.validate()
     assert graph.nodes["lm_head_trellis"].output.shape == source["lm_head.trellis"].shape
     source["lm_head.trellis"] = source["lm_head.trellis"][..., :20]
     with pytest.raises(ValueError, match="does not encode a rate"):
-        Exl3HeadSpec.from_source(source, hidden_size=128, vocab_size=251, tensor_parallel_size=1, tied=False)
+        Exl3HeadSpec.from_source(source, hidden_size=128, vocab_size=251, tensor_parallel_size=1)
 
 
 @requires_cuda
@@ -114,7 +111,6 @@ def test_coded_head_matches_decoded_weight_and_keeps_checkpoint_pointers(cb):
         hidden_size=128,
         vocab_size=251,
         tensor_parallel_size=1,
-        tied=False,
     )
     assert spec is not None
     head = CodedHead(spec, source, capacity=2)
@@ -137,7 +133,6 @@ def test_coded_head_matches_decoded_weight_and_keeps_checkpoint_pointers(cb):
             hidden_size=128,
             vocab_size=256,
             tensor_parallel_size=1,
-            tied=False,
         )
 
 

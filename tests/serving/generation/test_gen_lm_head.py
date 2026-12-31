@@ -134,6 +134,26 @@ def test_compiler_exl3_head_loads_codes_without_decoding_weight(tmp_path, monkey
     assert torch.isnan(dense).all(), "the compiler path must not materialize the dense head"
 
 
+def test_a_stored_exl3_head_is_the_head_whatever_the_config_ties(tmp_path, monkeypatch):
+    """An EXL3 file that stores a coded head stores its embedding apart from it, so the file decides: under a config
+    that ties the two, the head still loads from its codes and the runner keeps the embedding table it loaded."""
+    _write_coded_head(tmp_path, kt=8, nt=16, k_bits=6)
+    model, adopted = _model(model_id=str(tmp_path), tied=True, vocab=256, hidden=128)
+    marker = object()
+    model._coded_head_spec = object()
+    model._coded_head_source = vllm_model_gen._coded_lm_head_source(str(tmp_path))
+    monkeypatch.setattr(vllm_model_gen, "CodedHead", lambda spec, coded, capacity: marker)
+    assert _load(model) == {"lm_head.weight"}
+    assert model.lm_head is marker and adopted == []
+
+    # The decoded fallback, its parameter standing in as device-resident so the tied hand-off's guard is reached.
+    decoded, adopted = _model(model_id=str(tmp_path), tied=True, vocab=256, hidden=128)
+    decoded.lm_head = types.SimpleNamespace(weight=types.SimpleNamespace(data=types.SimpleNamespace(is_cuda=True)))
+    monkeypatch.setattr(vllm_model_gen, "_decode_lm_head_into", lambda head, coded: None)
+    assert _load(decoded) == {"lm_head.weight"}
+    assert adopted == [], "a head decoded from its codes is not the embedding table"
+
+
 def test_exl3_coded_head_zero_fills_vocab_padding(tmp_path):
     """EXL3 rounds the out extent to 128 and vLLM's ParallelLMHead to 64, so the decoded head can
     be WIDER than the logical vocab (and, once padded, narrower than the parameter). Copy what

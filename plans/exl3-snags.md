@@ -55,18 +55,12 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
   codebooks are new and unmeasured: run the card test in `tests/serving/generation/test_coded_head.py` before this
   ships.
 
-### 5a. A head the config ties to the embedding is always decoded
-
-- The coded head is refused when the config ties the head to the embedding, even where the EXL3 file stores the two
-  apart, as `turboderp/Qwen3-0.6B-exl3` does. Its head is therefore a decoded dense copy in serving.
-- Not changed. Whether the stored tensors or the config should decide is open.
-
-### 6. The head program cannot run on the NumPy backend
+### 6. Programs with a symbolic row count cannot run on the NumPy backend
 
 - `head_graph` leaves the row count symbolic inside the spelled reshapes, and `specialize_program` does not reach
   them, so `NumpyBackend().run` fails with `'Dim' object cannot be interpreted as an integer`.
-- The head's values are therefore checked only on a card. The loader's tests hold the same spelling to the decoded
-  weight for a plain linear.
+- The symbolic serving twins fail the same way in `IndexMapOp.forward`.
+- Checks here spell the program at a static row count instead.
 
 ## Fixed on this branch
 
@@ -75,6 +69,15 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
 - The in-graph decode took `K = words // 16`, so a tile of 40 words (2.5 bits) decoded as 2 bits with no error.
 - The output head and the stacked expert inputs refused any width that is not a multiple of 16 words.
 - All three now read the rate one way and refuse a width that encodes none.
+
+### 8. Under a config that ties head and embedding, serving swapped the stored embedding for the decoded head
+
+- `turboderp/Qwen3-0.6B-exl3` sets `tie_word_embeddings` but stores a plain f16 embedding and a separate coded head.
+- Serving refused the packed head for a tied config, decoded the head, then handed that decoded head to the runner as
+  the embedding table in place of the stored one. On CPU the two tables differ by 2.1 % and the logits move by 1.3 %.
+- Now the file decides: a stored coded head is the head, packed, and the runner keeps the embedding it loaded.
+- The loading tests for this need vLLM, which `make setup` does not install, so they are skipped in a default
+  environment. They were run here in a separate environment with vLLM 0.23.
 
 ## Environment, not Emmy
 
