@@ -37,12 +37,39 @@ def test_coded_head_is_architecture_independent_and_keeps_logical_vocab():
     [
         ({"tensor_parallel_size": 2}, _source()),
         ({"tied": True}, _source()),
-        ({}, _source(marker=None)),
     ],
 )
 def test_unsupported_coded_head_keeps_decoded_fallback(kwargs, source):
     base = dict(hidden_size=128, vocab_size=256, tensor_parallel_size=1, tied=False)
     assert Exl3HeadSpec.from_source(source, **(base | kwargs)) is None
+
+
+@pytest.mark.parametrize("cb", [0, 1, 2])
+def test_coded_head_is_spelled_under_every_codebook(cb, tmp_path):
+    """The marker selects the codebook the head program decodes: its spelling computes the decoded head's logits.
+    The spelling runs at static rows, since the NumPy backend cannot run the head program's symbolic reshapes."""
+    from safetensors.torch import save_file
+
+    from emmy.compiler.backend.numpy import NumpyBackend
+    from emmy.compiler.graph import Graph, Tensor
+    from emmy.compiler.ir.base import InputOp
+    from emmy.compiler.loader.safetensors import load_constants_from_safetensors
+
+    tensors, decoded = exl3_linear_tensors("lm_head", 256, 128, K=6, cb=cb)
+    source = {name: tensor.numpy() for name, tensor in tensors.items()}
+    spec = Exl3HeadSpec.from_source(source, hidden_size=128, vocab_size=251, tensor_parallel_size=1, tied=False)
+    assert spec == Exl3HeadSpec(bits=6, codebook=cb, hidden_size=128, stored_vocab_size=256, vocab_size=251)
+    head_graph(spec).validate()
+
+    graph = Graph()
+    graph.add_node(InputOp(), [], Tensor("x", (2, 128), spec.dtype), node_id="x")
+    graph.inputs, graph.outputs = ["x"], [spec.spell(graph, "x")]
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+    x = np.random.default_rng(0).standard_normal((2, 128)).astype(np.float16)
+    feed = {**load_constants_from_safetensors(graph, str(tmp_path)), "x": x}
+    result, _ = NumpyBackend().run(graph, input_data=feed)
+    want = x.astype(np.float32) @ decoded.astype(np.float32).T
+    np.testing.assert_allclose(result.outputs["logits"], want, rtol=3e-3, atol=3e-3 * float(np.abs(want).max()))
 
 
 def test_coded_head_rejects_ambiguous_marker_and_bad_storage():
@@ -74,12 +101,13 @@ def test_half_rate_coded_head_is_spelled():
 
 
 @requires_cuda
-def test_coded_head_matches_decoded_weight_and_keeps_checkpoint_pointers():
+@pytest.mark.parametrize("cb", [0, 1, 2])
+def test_coded_head_matches_decoded_weight_and_keeps_checkpoint_pointers(cb):
     import torch
 
     from emmy.serving.coded_head import CodedHead
 
-    tensors, decoded = exl3_linear_tensors("lm_head", 256, 128, K=2, cb=2)
+    tensors, decoded = exl3_linear_tensors("lm_head", 256, 128, K=2, cb=cb)
     source = {name: tensor.numpy() for name, tensor in tensors.items()}
     spec = Exl3HeadSpec.from_source(
         source,

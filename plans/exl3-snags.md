@@ -44,10 +44,22 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
 - Serving is not affected: it builds the layers and the head as separate programs.
 - Being fixed on this branch.
 
-### 5. The packed output head is kept for one codebook only
+### 5. A packed output head under the plain or `mcg` codebook has never run on a card
 
-- A head under the plain or the `mcg` codebook falls back to a decoded dense copy. The test model's head is plain.
-- Being looked at on this branch: first why the limit is there.
+- The head was kept packed for the `mul1` codebook only; the others fell back to a decoded dense copy. The limit
+  came in with the first version of the head (#498) with no stated reason, and its card test used `mul1` alone.
+- The limit is removed on this branch. The spelling is the trunk's, the three codebooks have the same value range
+  (largest value 3.97, 3.95 and 3.45), and at real head size all three lower to one Tile kernel that is offered the
+  same tensor-core tiles.
+- On CPU the spelled logits match the decoded head for all three. The compiled kernels for the plain and `mcg`
+  codebooks are new and unmeasured: run the card test in `tests/serving/generation/test_coded_head.py` before this
+  ships.
+
+### 5a. A head the config ties to the embedding is always decoded
+
+- The coded head is refused when the config ties the head to the embedding, even where the EXL3 file stores the two
+  apart, as `turboderp/Qwen3-0.6B-exl3` does. Its head is therefore a decoded dense copy in serving.
+- Not changed. Whether the stored tensors or the config should decide is open.
 
 ### 6. The head program cannot run on the NumPy backend
 
@@ -69,3 +81,4 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
 - `ptxas` is present only inside the Triton package of the virtual environment, and there is no card, so nothing past
   Kernel IR was built or run in this session.
 - Large files on Hugging Face come from a second host that the first network policy did not allow.
+- A compile to CUDA kernels on this machine can hit the shared memory limit and take other processes down with it.

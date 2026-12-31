@@ -42,8 +42,6 @@ class Exl3HeadSpec:
         if "lm_head.mcg" in source and "lm_head.mul1" in source:
             raise ValueError("EXL3 coded lm_head carries both mcg and mul1 codebook markers")
         codebook = 2 if "lm_head.mul1" in source else 1 if "lm_head.mcg" in source else 0
-        if codebook != 2:
-            return None
         from emmy.compiler.loader.exl3 import step_pair
 
         trellis = np.asarray(source["lm_head.trellis"])

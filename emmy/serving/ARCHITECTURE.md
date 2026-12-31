@@ -705,7 +705,7 @@ contract lives in [native/ARCHITECTURE.md](native/ARCHITECTURE.md); vLLM remains
   EXL3 checkpoints have no `lm_head.weight`; their coded `lm_head.{trellis,suh,svh}` tensors load directly. An NVFP4
   head's `lm_head.weight` holds packed codes, so `load_weights` reads it, its raw e4m3 block scales and its global
   scale directly from the checkpoint, at load time rather than construction. An eligible coded head (untied,
-  single-TP, and for EXL3 the `mul1` codebook) stays compressed. `CodedHead` (`serving/coded_head.py`) takes the
+  single-TP) stays compressed, an EXL3 head under any of its three codebooks. `CodedHead` (`serving/coded_head.py`) takes the
   `lm_head` slot, so vLLM's MTP proposer, which hands the draft model the target's head, shares it too, and both
   `compute_logits` paths pass its fp32 logits through a `logits_as_input` processor that scales and softcaps them.
   It compiles one program whose input is the step's sampled rows, on the `num_tokens` axis of serving's any-width
