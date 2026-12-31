@@ -2903,14 +2903,20 @@ def load_quantized_twin(model_dir, dtype):
     config = _auto_config_from_pretrained(model_dir)
     if getattr(config, "quantization_config", None) is not None:
         delattr(config, "quantization_config")
-    # Construct directly in the trace dtype.  Building in the framework default
-    # (normally fp32) and converting afterwards briefly holds both copies; that is
-    # enough to OOM even very large-memory hosts on checkpoints such as DeepSeek V4.
-    model = _auto_model_from_config(config, dtype=dtype)
     state: dict = {}
     for k, v in load_dequantized_state_dict(model_dir).items():
         t = torch.from_numpy(np.ascontiguousarray(v))
         state[k] = t.to(dtype) if t.is_floating_point() else t
+    # EXL3 codes its own head even where the config ties it to the embedding table. Those are two
+    # tensors, so they are not tied: the rule Transformers' from_pretrained applies.
+    head = state.get("lm_head.weight")
+    table = next((t for k, t in state.items() if k.endswith("embed_tokens.weight")), None)
+    if head is not None and table is not None and not torch.equal(head, table):
+        config.tie_word_embeddings = False
+    # Construct directly in the trace dtype.  Building in the framework default
+    # (normally fp32) and converting afterwards briefly holds both copies; that is
+    # enough to OOM even very large-memory hosts on checkpoints such as DeepSeek V4.
+    model = _auto_model_from_config(config, dtype=dtype)
     _trim_padded_weights(model, state)
     _pack_expert_state(model, state)
     missing, unexpected = model.load_state_dict(state, strict=False)

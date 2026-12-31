@@ -34,15 +34,15 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
 - Cut decisions already taken are kept only in the process. Nothing was written to the tune DB, since ranking by the
   prior measures nothing.
 
-### 4. Whole-model compile fails on a checkpoint whose config ties the embedding to the head
+### 4. Whole-model compile of the 28 layer model runs out of memory in loop fusion
 
-- `emmy compile <model> --seq-len 16 --ir loop` stops after about 80 s with `coded weight
-  'p_model_model_embed_tokens_weight' must have exactly one consumer, found []`.
-- The EXL3 file stores the embedding as plain f16 and the head as codes. After the trace, the constant named for the
-  embedding carries the head's checkpoint path and has no reader, and the constant named for the head feeds the
-  embedding gather.
-- Serving is not affected: it builds the layers and the head as separate programs.
-- Being fixed on this branch.
+- `emmy compile <model> --seq-len 16 --ir loop` on all 28 layers was killed for memory after 14.5 minutes. Memory
+  held near 5.8 GB for about 830 s, then rose to about 13.9 GB in under a minute, in the merge of loop ops.
+- Before that point the long phase sat in whole-graph walks run on each rewrite (`Graph.topological_order`,
+  `Graph.remove_orphans`).
+- A one-layer cut of the same checkpoint, head included, compiles in about 3 minutes.
+- Not investigated. Not checked on a machine with more memory, nor against an untied model of the same size.
+- Serving is not affected: it compiles one program per layer shape.
 
 ### 5. A packed output head under the plain or `mcg` codebook has never run on a card
 
@@ -111,6 +111,16 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
   down at 2.5 were both `b2.5-3`, and the later one silently replaced the earlier. The model in entry 9 lost 5 of
   its 18 profiles that way.
 - A twin is now named by its one rate, or by the rates in gate, up, down order where they differ.
+
+### 14. The compile's loader tied a head and an embedding the file stores apart
+
+- `load_quantized_twin` built the model from a config that ties head and embedding, then loaded two different stored
+  tensors into the one shared parameter, so one overwrote the other and the eager reference was wrong as well.
+  Whole-model compile then stopped with `coded weight ... must have exactly one consumer, found []`.
+- The loader now leaves the two untied where the file stores both and they differ, the rule Transformers' own
+  loading applies.
+- The serving loader `load_quantized_split_twin` also ties weights and was not examined for this case.
+
 
 ## Environment, not Emmy
 
