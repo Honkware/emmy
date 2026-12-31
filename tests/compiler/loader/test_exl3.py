@@ -596,21 +596,22 @@ def _stacked_slots_graph(experts: int, picks: int, n: int, k: int):
     return graph
 
 
-def _stacked_slots_case():
-    """The stacked-slots program over three coded experts, spelled, with its feed and the ``F.linear`` reference on each
-    pick's own decoded weights: ``(graph, spelled, feed, expected)``."""
+def _stacked_slots_case(K: float = 2, cb: int = 0):
+    """The stacked-slots program over three coded experts at rate ``K`` under codebook ``cb``, spelled, with its feed
+    and the ``F.linear`` reference on each pick's own decoded weights: ``(graph, spelled, feed, expected)``."""
     from emmy.compiler.loader.binder import bind_constants
     from emmy.compiler.loader.quant import spell_trellis_inputs
 
     experts, picks, n, k = 3, 2, 128, 128
-    coded = [exl3_linear_tensors(f"e{e}", n, k, K=2, cb=0) for e in range(experts)]
-    coded2 = [exl3_linear_tensors(f"d{e}", n, n, K=2, cb=0) for e in range(experts)]
+    coded = [exl3_linear_tensors(f"e{e}", n, k, K=K, cb=cb) for e in range(experts)]
+    coded2 = [exl3_linear_tensors(f"d{e}", n, n, K=K, cb=cb) for e in range(experts)]
+    words = int(16 * K)
 
     def stack(layers, base, leaf):
         return np.stack([t[f"{base}{e}.{leaf}"].numpy() for e, (t, _) in enumerate(layers)])
 
     graph = _stacked_slots_graph(experts, picks, n, k)
-    spelled = spell_trellis_inputs(graph, {"w": (0, (experts, k // 16, n // 16, 32)), "w2": (0, (experts, n // 16, n // 16, 32))})
+    spelled = spell_trellis_inputs(graph, {"w": (cb, (experts, k // 16, n // 16, words)), "w2": (cb, (experts, n // 16, n // 16, words))})
     x = _linear_input(graph)
     sel = np.array([2, 0], dtype=np.int64)
     feed = bind_constants(graph, {})
@@ -648,6 +649,21 @@ def test_input_spelling_gathers_stacked_experts_by_a_selector():
     got = result.outputs[graph.outputs[0]]
     assert got.shape == (2, 128, 1)
     np.testing.assert_allclose(got.astype(np.float32), expected, rtol=3e-3, atol=3e-3 * float(np.abs(expected).max()))
+
+
+def test_stacked_experts_at_a_half_rate_match_the_decoded_weights():
+    """Experts stored at a half rate are gathered and contracted like whole-rate ones; a half rate outside the mul1
+    codebook is refused."""
+    from emmy.compiler.backend.numpy import NumpyBackend
+    from emmy.compiler.loader.quant import spell_trellis_inputs
+
+    graph, _spelled, feed, expected = _stacked_slots_case(K=2.5, cb=2)
+    assert tuple(d.as_static() for d in graph.nodes["w"].output.shape) == (3, 8, 8, 40)
+    result, _ = NumpyBackend().run(graph, input_data=feed)
+    got = result.outputs[graph.outputs[0]].astype(np.float32)
+    np.testing.assert_allclose(got, expected, rtol=3e-3, atol=3e-3 * float(np.abs(expected).max()))
+    with pytest.raises(ValueError, match="mul1"):
+        spell_trellis_inputs(_stacked_slots_graph(3, 2, 128, 128), {"w": (0, (3, 8, 8, 40)), "w2": (0, (3, 8, 8, 40))})
 
 
 @requires_cuda

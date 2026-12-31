@@ -69,7 +69,7 @@ from emmy.compiler.dtype import (
 )
 from emmy.compiler.graph import Graph
 from emmy.compiler.ir.base import ConstantOp
-from emmy.compiler.loader.exl3 import HAD_BLOCK, decode_trellis, fold_hadamard
+from emmy.compiler.loader.exl3 import HAD_BLOCK, decode_trellis, fold_hadamard, step_pair
 
 logger = logging.getLogger(__name__)
 
@@ -2758,8 +2758,9 @@ def spell_trellis_inputs(graph: Graph, specs: dict[str, tuple[int, tuple[int, ..
             raise ValueError(f"spell_trellis_inputs: input {name!r} must be a static (..., out, in) weight")
         *lead, n, k = (d.as_static() for d in out.shape)
         lead = tuple(lead)
-        if len(codes_shape) != len(lead) + 3 or codes_shape[:-3] != lead or codes_shape[-1] % 16:
+        if len(codes_shape) != len(lead) + 3 or codes_shape[:-3] != lead:
             raise ValueError(f"spell_trellis_inputs: {name!r} codes shape {codes_shape} is not (*{lead}, k_pad/16, n_pad/16, 16*K)")
+        step_pair(codes_shape[-1], cb)
         k_pad, n_pad = codes_shape[-3] * 16, codes_shape[-2] * 16
         if (k_pad, n_pad) != (-(-k // HAD_BLOCK) * HAD_BLOCK, -(-n // HAD_BLOCK) * HAD_BLOCK):
             raise ValueError(f"spell_trellis_inputs: {name!r} codes shape {codes_shape} does not pad weight shape {(n, k)}")
