@@ -338,8 +338,10 @@ an `AutoModel` trunk yields hidden states instead of logits (the serving plugin'
   (`serving/gen_runner.py`). There is no automatic dense serving fallback; an unsupported coded linear fails during
   birth-time spelling. Either way every routed expert keeps its PACKED CODES. EXL3 stores experts as per-expert
   MODULES, so `_expert_slot` reports an expert index and `_stack_exl3_experts` stacks each `(layer, projection, leaf)`
-  triple into one E-leading tensor, putting `suh` in its 128-blocked form and trimming `svh` to the logical out extent
-  — the shapes `spell_trellis_inputs` declares, so a launch's per-expert slice needs no reshape. DeepSeek-lineage FP8
+  triple into one E-leading tensor, putting `suh` in its 128-blocked form and trimming `svh` to the logical out extent:
+  the shapes `spell_trellis_inputs` declares, so a launch's per-expert slice needs no reshape. A layer whose experts
+  differ in rate has one such stack per rate profile, each with the experts it holds, in the store's `profiles`
+  instead of its `layers`. DeepSeek-lineage FP8
   checkpoints use the same per-expert module layout for ordinary 2-D weights and block scales; `_stack_expert_modules`
   preserves FP8 bits on the uint8 carrier, stacks scales as float32, concatenates gate and up along the output axis,
   and leaves down weights in checkpoint orientation. Ignored dense layers take the same path without scales. The store

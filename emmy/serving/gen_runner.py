@@ -315,6 +315,21 @@ def _pinned(tensor, nbytes=0):
     return raw, device_view(raw)
 
 
+def _expert_stacks(moe):
+    """The expert stacks of one MoE layer: the layer's own, or one per rate profile where its experts differ in rate."""
+    return moe.get("profiles") or [moe]
+
+
+def _slots_plan_over(plan, names, experts):
+    """The fixed-slot ``plan`` over stacks of ``experts`` experts: the kernels read the stacked inputs ``names`` at the
+    picks alone, so one program serves every stack length and only the memory those inputs must hold changes."""
+    from dataclasses import replace
+
+    from emmy.compiler.dim import Dim
+
+    return replace(plan, buffers=[replace(b, shape=(Dim(experts), *b.shape[1:])) if b.name in names else b for b in plan.buffers])
+
+
 def _place_experts(tensors, paging):
     """One MoE layer's E-stacked expert tensors where the expert budget puts them, each entry of ``tensors`` replaced
     as it lands, so the host holds one loaded tensor at most beside the pinned pages: on the device whole when
@@ -1778,7 +1793,8 @@ class EmmyGenRunner:
                 if tiers["one"] is not None and moe_top_k > 0:
                     from emmy import config as emmy_config
 
-                    num_e = next(iter(einputs.values())).shape[0]
+                    # Every expert of the layer, as the twin declares: a rate profile holding fewer runs the same program.
+                    num_e = experts.gate_up_proj.shape[0]
                     paging = emmy_config.gen_expert_slots(num_e, moe_top_k)
                     # Shape carriers as large as every expert of a layer: never written, so their pages cost no host memory.
                     stacked_w = [torch.empty(num_e, *logical[n], dtype=dtype) for n in w_names]
@@ -1795,10 +1811,10 @@ class EmmyGenRunner:
                         "nvfp4_specs": {n: (tuple(einputs[n].shape), tuple(einputs[f"{n}_scale"].shape)) for n in nvfp4_specs}
                         if nvfp4_specs
                         else None,
-                        "trellis_specs": {n: (codebook, tuple(einputs[n].shape)) for n, (codebook, _) in trellis_specs.items()}
+                        "trellis_specs": {n: (codebook, (num_e, *shape)) for n, (codebook, shape) in trellis_specs.items()}
                         if trellis_specs
                         else None,
-                        "aux_examples": {n: torch.zeros(*einputs[n].shape, dtype=einputs[n].dtype) for n in aux_examples}
+                        "aux_examples": {n: torch.zeros(num_e, *a.shape, dtype=a.dtype) for n, a in aux_examples.items()}
                         if aux_examples
                         else None,
                         "weight_inputs": ind_names,
@@ -1978,7 +1994,8 @@ class EmmyGenRunner:
             # they come off the twin, de-interleaved here when the layout needs it so the
             # wrapper's chunk-half gate/up split holds.
             einputs = (expert_store or {}).get("layers", {}).get(i)
-            if einputs is None:
+            profiles = (expert_store or {}).get("profiles", {}).get(i)
+            if einputs is None and profiles is None:
                 einputs = {"w_gate_up": experts.gate_up_proj.detach().to(dtype), "w_down": experts.down_proj.detach().to(dtype)}
                 if has_bias:
                     einputs["b_gate_up"] = experts.gate_up_proj_bias.detach().to(dtype)
@@ -1990,6 +2007,12 @@ class EmmyGenRunner:
             # DeepSeek V4's reference runtime scores its experts in float32; in float16 a near-tie
             # for the last of the top-k flips on rounding alone, and the tokens part ways.
             router_float32 = getattr(text_config, "model_type", None) == "deepseek_v4"
+            stacks = profiles or [(None, einputs)]
+            num_experts = sum(next(iter(inputs.values())).shape[0] for _, inputs in stacks)
+            if profiles and emmy_config.gen_expert_slots(num_experts, moe_top_k) is not None:
+                raise NotImplementedError(
+                    f"layer {i}: experts whose rates differ inside one layer cannot be paged; unset EMMY_GEN_EXPERTS_GPU"
+                )
             moe_meta.append(
                 {
                     "gate": serving_router(gate, torch.float32 if router_float32 else dtype),
@@ -1998,12 +2021,11 @@ class EmmyGenRunner:
                     # learned gate only weights them. Its call needs the step's token ids.
                     "hash": getattr(gate, "tid2eid", None) is not None,
                     "softmax_topk": type(gate).__name__ in _SOFTMAX_TOPK_ROUTERS,
-                    "inputs": einputs,
                     # A streamed load holds their shapes alone, and this reads their values (``load_quantized_split``).
                     "read": (expert_store or {}).get("read"),
                     "local_layer": local_i,
                     "layer": i,
-                    "num_experts": int(next(iter(einputs.values())).shape[0]),
+                    "num_experts": int(num_experts),
                     # k routed experts per token — the fixed-slot tier's slot count.
                     "top_k": int(getattr(text_config, "num_experts_per_tok", 0) or 0),
                     "accumulate_float32": bool(getattr(gate, "_emmy_routed_accumulate_float32", False)),
@@ -2019,19 +2041,29 @@ class EmmyGenRunner:
             )
             # Every per-expert tensor's per-layer shape (plus the codebook ids on the EXL3
             # path) is in the key: the shared program bakes the CODES shape too, and EXL3's
-            # mixed allocation lets K vary per layer.
-            shape_key = (
-                tuple(sorted((n, tuple(t.shape[1:]), str(t.dtype)) for n, t in einputs.items())),
-                tuple(sorted(((expert_store or {}).get("codebooks", {}).get(i) or {}).items())),
-                act_tag,
-                transposed,
-                has_bias,
-            )
-            g = expert_groups.get(shape_key)
-            if g is None:
-                g = expert_groups[shape_key] = len(expert_tiers)
-                expert_tiers.append(_build_expert_group(g, experts, einputs, expert_w, expert_fmt, trellis, has_bias, transposed, i))
-            moe_meta[-1]["group"] = g
+            # mixed allocation lets K vary per layer, and per expert inside one.
+            for members, inputs in stacks:
+                shape_key = (
+                    tuple(sorted((n, tuple(t.shape[1:]), str(t.dtype)) for n, t in inputs.items())),
+                    tuple(sorted(((expert_store or {}).get("codebooks", {}).get(i) or {}).items())),
+                    act_tag,
+                    transposed,
+                    has_bias,
+                )
+                g = expert_groups.get(shape_key)
+                if g is None:
+                    g = expert_groups[shape_key] = len(expert_tiers)
+                    expert_tiers.append(_build_expert_group(g, experts, inputs, expert_w, expert_fmt, trellis, has_bias, transposed, i))
+                stack = {"inputs": inputs, "group": g}
+                if members is None:
+                    moe_meta[-1] |= stack
+                    continue
+                # Each expert's place in its profile's stack, -1 for an expert of another profile.
+                position = torch.full((num_experts,), -1, dtype=torch.int64)
+                position[members] = torch.arange(len(members))
+                shared = {n: moe_meta[-1][n] for n in ("local_layer", "layer", "top_k", "accumulate_float32")}
+                stack |= {"num_experts": len(members), "experts": members, "position": position}
+                moe_meta[-1].setdefault("profiles", []).append(shared | stack)
             return pre_w, post_w
 
         for local_i, (i, block) in enumerate(layer_items):
@@ -2693,35 +2725,41 @@ class EmmyGenRunner:
                     free / 2**30,
                     total / 2**30,
                 )
-                for m in self._moe:
-                    if m is None:
+                for moe in self._moe:
+                    if moe is None:
                         continue
-                    m["gate"] = m["gate"].to("cuda")
-                    num_e = m["num_experts"]
-                    sizes = m["bytes"] = {n: t[0].numel() * t.element_size() for n, t in m["inputs"].items()}
-                    paging = emmy_config.gen_expert_slots(num_e, m["top_k"])
-                    # Paged: the first ``resident`` experts on the device for good, the rest in pinned, mapped host
-                    # memory, and ``slots`` device slots the paging program moves those into (bound below); the
-                    # routed path reads each expert at its home, a host one in place over the link. In place: the
-                    # store the loader built shares this dict, so replacing an entry drops the loaded tensor as it
-                    # lands, and the host holds the pinned pages plus one tensor, never two copies of every expert.
+                    moe["gate"] = moe["gate"].to("cuda")
                     # A streamed load read the layer's shapes alone: its values are read now, one layer at a time.
-                    if (read := m.pop("read", None)) is not None:
-                        m["inputs"] = read(layer_range=(m["layer"], m["layer"] + 1))[1]["layers"][m["layer"]]
-                    m["inputs"] = _place_experts(m["inputs"], paging)
-                    if paging is not None:
-                        resident = paging[1]
-                        m["addrs"] = {
-                            n: [on_device.data_ptr() + e * sizes[n] for e in range(resident)]
-                            + [view.data_ptr() + e * sizes[n] for e in range(num_e - resident)]
-                            for n, (on_device, _, view) in m["inputs"].items()
-                        }
-                        m["paging"] = paging
-                    else:
-                        m["addrs"] = {n: [t.data_ptr() + e * sizes[n] for e in range(num_e)] for n, t in m["inputs"].items()}
-                    # Each expert's slice of every E-leading tensor as (input, address, bytes): the routed path's
-                    # pointer swaps.
-                    m["slices"] = [[(n, m["addrs"][n][e], sizes[n]) for n in m["inputs"]] for e in range(num_e)]
+                    if (read := moe.pop("read", None)) is not None:
+                        store = read(layer_range=(moe["layer"], moe["layer"] + 1))[1]
+                        stacks = store.get("profiles", {}).get(moe["layer"]) or [(None, store["layers"][moe["layer"]])]
+                        for stack, (_, inputs) in zip(_expert_stacks(moe), stacks, strict=True):
+                            stack["inputs"] = inputs
+                    for m in _expert_stacks(moe):
+                        if "position" in m:
+                            m["position"] = m["position"].to("cuda")
+                        num_e = m["num_experts"]
+                        sizes = m["bytes"] = {n: t[0].numel() * t.element_size() for n, t in m["inputs"].items()}
+                        paging = emmy_config.gen_expert_slots(num_e, m["top_k"])
+                        # Paged: the first ``resident`` experts on the device for good, the rest in pinned, mapped host
+                        # memory, and ``slots`` device slots the paging program moves those into (bound below); the
+                        # routed path reads each expert at its home, a host one in place over the link. In place: the
+                        # store the loader built shares this dict, so replacing an entry drops the loaded tensor as it
+                        # lands, and the host holds the pinned pages plus one tensor, never two copies of every expert.
+                        m["inputs"] = _place_experts(m["inputs"], paging)
+                        if paging is not None:
+                            resident = paging[1]
+                            m["addrs"] = {
+                                n: [on_device.data_ptr() + e * sizes[n] for e in range(resident)]
+                                + [view.data_ptr() + e * sizes[n] for e in range(num_e - resident)]
+                                for n, (on_device, _, view) in m["inputs"].items()
+                            }
+                            m["paging"] = paging
+                        else:
+                            m["addrs"] = {n: [t.data_ptr() + e * sizes[n] for e in range(num_e)] for n, t in m["inputs"].items()}
+                        # Each expert's slice of every E-leading tensor as (input, address, bytes): the routed path's
+                        # pointer swaps.
+                        m["slices"] = [[(n, m["addrs"][n][e], sizes[n]) for n in m["inputs"]] for e in range(num_e)]
                 if self._routing_histogram_interval:
                     width = max(m["num_experts"] for m in self._moe if m is not None)
                     self._routing_histogram_counts = torch.zeros(len(self._moe), width, dtype=torch.int64, device="cuda")
@@ -2755,9 +2793,7 @@ class EmmyGenRunner:
                         self._slot_rows_sel = torch.zeros(max(widths), k, dtype=torch.int64, device="cuda")
                         self._slot_rows_partials = torch.empty(max(widths), k, h, dtype=partial_dtype, device="cuda")
                         shared += [(rows, self._slot_rows_sel[:rows], self._slot_rows_partials[:rows]) for rows in sorted(widths)]
-                    for layer, m in enumerate(self._moe):
-                        if m is None:
-                            continue
+                    for m in (stack for moe in self._moe if moe is not None for stack in _expert_stacks(moe)):
                         m["slot_rows"] = {}
                         for rows, sel, partials in shared:
                             tiers = self._expert_tiers[m["group"]]
@@ -2772,7 +2808,7 @@ class EmmyGenRunner:
                                 slots["examples"],
                                 None,
                                 slots["dtype"],
-                                plan=slots["plan"],
+                                plan=_slots_plan_over(slots["plan"], m["inputs"], m["num_experts"]) if "position" in m else slots["plan"],
                                 aux_examples=slots["aux_examples"] if "paging" in m else {**(slots["aux_examples"] or {}), **m["inputs"]},
                                 weight_inputs=slots["weight_inputs"],
                                 arena=slots["arena"],
@@ -2783,7 +2819,7 @@ class EmmyGenRunner:
                                 p.alias_buffer(prog.output_names[0], partials)
                             else:
                                 p.alias_buffer("scores", self._slot_scores[:rows])
-                                if self._post_decode is not None and len((post := self._post_decode[layer]).output_names) == 4:
+                                if self._post_decode is not None and len((post := self._post_decode[m["local_layer"]]).output_names) == 4:
                                     # The routed input and the shared expert's output are the post twin's own buffers:
                                     # under a step's capture the program reads them where the twin wrote them.
                                     for name, out in (("x", post.output_names[1]), ("shared", post.output_names[3])):
@@ -2803,9 +2839,7 @@ class EmmyGenRunner:
                 # One instance of each grouped prefill program per layer over its own experts, as the fixed-slot ones;
                 # each launch is lent its rows, output and selector (:meth:`_launch_experts`), so the instances share
                 # one arena: the decoded weights of a launch's experts.
-                for m in self._moe:
-                    if m is None:
-                        continue
+                for m in (stack for moe in self._moe if moe is not None for stack in _expert_stacks(moe)):
                     m["blocks"] = {}
                     for rows, grouped in self._expert_tiers[m["group"]]["group"].items():
                         prog, _ = _compile_split(
@@ -3173,8 +3207,8 @@ class EmmyGenRunner:
         through the arena the outputs live in: the others write only their scratch and the memory lent to them."""
         if self.hc_mult == 1 or self._moe is None or (moe := self._moe[layer]) is None:
             return False
-        tiers = self._expert_tiers[moe["group"]]
-        programs = [tiers[tier] for tier in ("sym", "bucket", "one", "m256") if tiers[tier] is not None]
+        sets = [self._expert_tiers[stack["group"]] for stack in _expert_stacks(moe)]
+        programs = [tiers[tier] for tiers in sets for tier in ("sym", "bucket", "one", "m256") if tiers[tier] is not None]
         return all(self._expert_swap_safe[id(p)] for p in programs)
 
     def _route_post_device(self, layer, attn_out, residual, gate=None, *, lora=None):
@@ -3276,7 +3310,7 @@ class EmmyGenRunner:
             return combine_routed_experts(
                 xn,
                 gated,
-                lambda xn, take, counts: self._launch_experts(moe, xn, take, counts),
+                lambda xn, take, counts: self._run_experts(moe, xn, take, counts),
                 num_experts=moe["num_experts"],
                 accumulate_float32=moe.get("accumulate_float32", False),
             )
@@ -3325,13 +3359,17 @@ class EmmyGenRunner:
             # Row by row through the one selector and partials pair: a row's combine is queued on
             # this stream before the next row's launches overwrite them.
             for row in range(t):
-                self._slot_sel.copy_(indices[row])
                 rows = slice(row, row + 1)
-                routed = self._run_slots(moe["slots"], xn[rows], scores[rows], None if shared is None else shared[rows])
+                if "profiles" in moe:
+                    routed, partials = None, self._run_profile_slots(moe, xn[rows], indices[row])
+                else:
+                    self._slot_sel.copy_(indices[row])
+                    routed = self._run_slots(moe["slots"], xn[rows], scores[rows], None if shared is None else shared[rows])
+                    partials = self._slot_partials
                 if routed is None:
                     # [1, k] @ [k, H] — the fixed-shape weighted combine.
                     routed = _combine_slot_partials(
-                        scores[rows], self._slot_partials, xn.dtype, accumulate_float32=moe.get("accumulate_float32", False)
+                        scores[rows], partials, xn.dtype, accumulate_float32=moe.get("accumulate_float32", False)
                     )
                     if shared is not None:
                         routed += shared[rows]
@@ -3339,6 +3377,21 @@ class EmmyGenRunner:
                     routed = routed.clone()  # the next row's launches overwrite the program's output
                 combined.append(routed)
         return combined[0] if len(combined) == 1 else torch.cat(combined)
+
+    def _run_profile_slots(self, moe, xn, picks):
+        """The ``[k, H]`` partials of one row's ``picks`` in a layer whose experts differ in rate: each rate profile's
+        slot program runs on every pick, and a pick keeps the partial of the profile that holds its expert. A profile
+        runs its first expert in the place of the picks it does not hold, so the launches stay fixed whatever the
+        routing."""
+        import torch
+
+        partials = torch.zeros_like(self._slot_partials)
+        for profile in moe["profiles"]:
+            position = profile["position"][picks]
+            self._slot_sel.copy_(position.clamp(min=0))
+            self._run_slots(profile["slots"], xn, None, None)
+            partials = torch.where((position >= 0).unsqueeze(1), self._slot_partials, partials)
+        return partials
 
     def _run_slots(self, slots, xn, scores, shared):
         """Run one fixed-slot program on the step's rows ``xn``, its selector already written. Returns the routed sum
@@ -3440,8 +3493,32 @@ class EmmyGenRunner:
         if payload := self.routing_histogram():
             logger.info("[gen_runner] routing histogram %s", json.dumps(payload, separators=(",", ":")))
 
+    def _run_experts(self, moe, xn, take, counts):
+        """:meth:`_launch_experts` over every expert stack of a layer, with its contract: a layer whose experts differ
+        in rate launches each rate profile's experts on their own programs, and ``take`` keeps its order."""
+        import numpy as np
+        import torch
+
+        if "profiles" not in moe:
+            return self._launch_experts(moe, xn, take, counts)
+        starts = np.cumsum([0, *counts])
+        outputs, order, at, rows = [], [], [], 0
+        for profile in moe["profiles"]:
+            held = [counts[e] for e in profile["experts"]]
+            if not any(held):
+                continue
+            # The profile's entries of ``take``, in its own expert order.
+            entries = np.concatenate([np.arange(starts[e], starts[e + 1]) for e in profile["experts"]])
+            entries = torch.from_numpy(entries).to(xn.device, non_blocking=True)
+            out, where = self._launch_experts(profile, xn, take[entries], held)
+            outputs.append(out)
+            order.append(entries)
+            at.append(where + rows)
+            rows += out.shape[0]
+        return torch.cat(outputs), torch.cat(at)[torch.cat(order).argsort()]
+
     def _launch_experts(self, moe, xn, take, counts):
-        """Every hit expert of one MoE layer on its routed rows (caller holds the GPU lock; the runs
+        """Every hit expert of one expert stack of a MoE layer on its routed rows (caller holds the GPU lock; the runs
         go on torch's current stream): ``take`` lists the rows of ``xn`` each expert gets, contiguously
         in expert order, ``counts[e]`` how many; returns the outputs and, for each entry of ``take``, the
         output row that holds it. Tier routing mirrors the main programs: M=1 twin, then the

@@ -2081,24 +2081,35 @@ def _expert_logical_dims(model, layer: int) -> dict[str, tuple[int, int]]:
     return {"w_gate": (inter, hidden), "w_up": (inter, hidden), "w_down": (hidden, inter)}
 
 
-def _stack_exl3_experts(layer: int, by_name: dict, model) -> dict:
-    """Stack one MoE layer's per-expert EXL3 tensors into the E-leading program inputs.
+def _stack_exl3_experts(layer: int, by_name: dict, model) -> list[tuple[list[int], dict]]:
+    """Stack one MoE layer's per-expert EXL3 tensors into the E-leading program inputs, one stack per rate profile:
+    ``(experts, inputs)`` in the order of each profile's first expert. A code tensor's width is its rate, so experts of
+    different rates share no stack.
 
     Expert order is the checkpoint's own index and must be gapless (a hole is a broken
     checkpoint, not a layout to guess at). Channel vectors retain their full padded checkpoint
     extents, matching the generic reconstruction algebra's input contract."""
+    dims = _expert_logical_dims(model, layer)
+    order = {name: sorted(d) for name, d in by_name.items()}
+    n_e = len(next(iter(order.values())))
+    for name, indices in order.items():
+        if indices != list(range(n_e)):
+            raise ValueError(f"expert store: layer {layer} input {name!r} covers experts {indices[:4]}... — expected 0..{n_e - 1}")
+    profiles: dict[tuple, list[int]] = {}
+    for e in range(n_e):
+        profiles.setdefault(tuple(by_name[name][e].shape for name in order), []).append(e)
+    return [(experts, _stack_exl3_profile(layer, by_name, experts, dims)) for experts in profiles.values()]
+
+
+def _stack_exl3_profile(layer: int, by_name: dict, experts: list[int], dims: dict) -> dict:
+    """The E-leading program inputs of one rate profile's ``experts``."""
     import torch  # noqa: PLC0415
 
     from emmy.compiler.loader.exl3 import HAD_BLOCK  # noqa: PLC0415
 
-    dims = _expert_logical_dims(model, layer)
-    order = {name: sorted(d) for name, d in by_name.items()}
-    n_e = len(next(iter(order.values())))
     out = {}
-    for name, indices in order.items():
-        if indices != list(range(n_e)):
-            raise ValueError(f"expert store: layer {layer} input {name!r} covers experts {indices[:4]}... — expected 0..{n_e - 1}")
-        stacked = torch.stack([by_name[name][e] for e in indices], dim=0)
+    for name in by_name:
+        stacked = torch.stack([by_name[name][e] for e in experts], dim=0)
         n, k = dims[name.removesuffix("_suh").removesuffix("_svh")]
         if name.endswith("_suh"):
             stacked = stacked[:, : -(-k // HAD_BLOCK) * HAD_BLOCK]
@@ -2389,7 +2400,8 @@ def load_quantized_split(
     ``(layer, projection, leaf)`` triple stacks into one E-leading tensor: ``w_gate`` /
     ``w_up`` / ``w_down`` (int16 codes) plus each one's ``_suh`` (128-blocked) and ``_svh``
     (sliced to the logical out extent) channel vectors — exactly the shapes
-    ``spell_trellis_inputs`` declares. Gate and up stay SEPARATE (their ``suh`` differ).
+    ``spell_trellis_inputs`` declares. Gate and up stay SEPARATE (their ``suh`` differ). A layer whose
+    experts differ in rate has one such stack per rate profile, under ``"profiles"`` instead of ``"layers"``.
 
     The dense TRUNK has two lanes, and ``compress_trunk`` picks between them:
 
@@ -2429,7 +2441,8 @@ def load_quantized_split(
     Returns ``(model, expert_store)`` with ``expert_store = {"fmt": "mxfp4" | "nvfp4" | "f8e4m3" | "exl3" | None,
     "layers": {layer_index: {input_name: tensor}}}`` (``fmt`` None = experts unquantized), plus
     ``"codebooks": {layer_index: {input_name: cb}}`` on the EXL3 path (the codebook id the
-    speller stamps on each decode), ``"dir"`` (the resolved checkpoint directory),
+    speller stamps on each decode) and ``"profiles": {layer_index: [(experts, {input_name: tensor})]}`` for the
+    EXL3 layers whose experts differ in rate, ``"dir"`` (the resolved checkpoint directory),
     ``"trunk"`` (``"values"`` or ``"codes"``) and ``"keys"`` (each module key → the checkpoint key it loads from).
     """
     from pathlib import Path  # noqa: PLC0415
@@ -2517,6 +2530,7 @@ def load_quantized_split(
     # EXL3: per-expert tensors arrive one module at a time, so collect them keyed by expert
     # index and stack once the whole checkpoint is read.
     per_expert: dict[int, dict[str, dict[int, object]]] = {}
+    profiles_store: dict[int, list[tuple[list[int], dict]]] = {}
     codebooks: dict[int, dict[str, int]] = {}
     coded_trunk: set[str] = set()  # compress_trunk: the coded trunk weights left undecoded
     fmt: str | None = None
@@ -2691,8 +2705,12 @@ def load_quantized_split(
     # box survives). Dropping each layer's sources as it stacks keeps the peak at one layer over.
     for layer in sorted(per_expert):
         by_name = per_expert.pop(layer)
-        stack = _stack_exl3_experts if any(t.dtype == torch.int16 for d in by_name.values() for t in d.values()) else _stack_expert_modules
-        layers_store.setdefault(layer, {}).update(stack(layer, by_name, model))
+        if not any(t.dtype == torch.int16 for d in by_name.values() for t in d.values()):
+            layers_store.setdefault(layer, {}).update(_stack_expert_modules(layer, by_name, model))
+        elif len(stacks := _stack_exl3_experts(layer, by_name, model)) == 1:
+            layers_store.setdefault(layer, {}).update(stacks[0][1])
+        else:
+            profiles_store[layer] = stacks
 
     # De-interleave the gate/up family once, so the wrapper's chunk-half split holds.
     trunk = getattr(model, "model", model)
@@ -2762,6 +2780,7 @@ def load_quantized_split(
     return model, {
         "fmt": fmt,
         "layers": layers_store,
+        "profiles": profiles_store,
         "codebooks": codebooks,
         "dir": str(model_dir),
         "trunk": "codes" if coded_trunk else "values",

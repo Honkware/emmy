@@ -7,7 +7,9 @@ reproduces the eager block tail exactly. Pure eager, CPU, fp32 — no compile.
 """
 
 from dataclasses import replace
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from tests.serving.helpers import per_expert
@@ -899,10 +901,11 @@ def test_split_gate_up_expert_wrapper_matches_the_merged_form():
         torch.testing.assert_close(split(x, w_gate, w_up, w_down), merged(x, w_gate_up, w_down))
 
 
-def _exl3_moe_checkpoint(dirpath, cfg, *, routing_bias=None, omit_routing_bias=False):
+def _exl3_moe_checkpoint(dirpath, cfg, *, routing_bias=None, omit_routing_bias=False, expert_rates=None):
     """A tiny GLM-MoE EXL3 checkpoint: every layer linear trellis-coded (the routed experts as
     per-expert modules, the way the real checkpoint stores them), norms / router / embeddings
-    fp16. Returns the decoded reference state dict, keyed as the checkpoint stores it."""
+    fp16. ``expert_rates`` gives each expert its gate, up and down rates, under the ``mul1`` codebook; without it every
+    expert is stored at 2 bits. Returns the decoded reference state dict, keyed as the checkpoint stores it."""
     import json
 
     import numpy as np
@@ -943,13 +946,16 @@ def _exl3_moe_checkpoint(dirpath, cfg, *, routing_bias=None, omit_routing_bias=F
         ref.pop(key, None)
     for e in range(cfg.n_routed_experts):
         for layer in range(cfg.first_k_dense_replace, cfg.num_hidden_layers):
-            for proj, (n, k) in (
-                ("gate_proj", (cfg.moe_intermediate_size, cfg.hidden_size)),
-                ("up_proj", (cfg.moe_intermediate_size, cfg.hidden_size)),
-                ("down_proj", (cfg.hidden_size, cfg.moe_intermediate_size)),
+            for i, (proj, (n, k)) in enumerate(
+                (
+                    ("gate_proj", (cfg.moe_intermediate_size, cfg.hidden_size)),
+                    ("up_proj", (cfg.moe_intermediate_size, cfg.hidden_size)),
+                    ("down_proj", (cfg.hidden_size, cfg.moe_intermediate_size)),
+                )
             ):
                 base = f"model.layers.{layer}.mlp.experts.{e}.{proj}"
-                coded, dec = exl3_linear_tensors(base, n, k)
+                rate = {"K": expert_rates[e][i], "cb": 2} if expert_rates else {}
+                coded, dec = exl3_linear_tensors(base, n, k, **rate)
                 tensors.update(coded)
                 ref[base + ".weight"] = torch.from_numpy(np.ascontiguousarray(dec))
     save_file({k: v.clone() for k, v in tensors.items()}, str(dirpath / "model.safetensors"))
@@ -1132,6 +1138,166 @@ def test_load_quantized_split_keeps_exl3_experts_coded(tmp_path):
     for key in ("model.layers.0.self_attn.q_proj.weight", "model.layers.1.mlp.shared_experts.gate_proj.weight"):
         assert not sd[key].is_meta
         torch.testing.assert_close(sd[key], ref[key], rtol=0, atol=0)
+
+
+#: Gate, up and down rates of the tiny checkpoint's four experts: two rate profiles hold two experts and one, a third
+#: spends the first one's rates on other projections.
+_MIXED_RATES = [(2, 2, 2.5), (2.5, 2.5, 2), (2, 2, 2.5), (3, 3, 2.5)]
+
+
+def _mixed_rate_runner(tmp_path, monkeypatch):
+    """The generative runner over a checkpoint whose experts differ in rate inside one layer, its programs traced and
+    spelled as serving compiles them and run on the NumPy backend in place of the card. Returns it with the split
+    load's store and the decoded reference weights."""
+    import torch
+    import transformers
+
+    from emmy.compiler.backend.numpy import NumpyBackend
+    from emmy.compiler.loader.binder import bind_constants
+    from emmy.compiler.loader.quant import spell_trellis_inputs
+    from emmy.compiler.trace.huggingface import load_quantized_split
+    from emmy.serving import gen_runner, roofline
+
+    cfg = _tiny_glm4_moe_config(transformers)
+    torch.manual_seed(0)
+    ref = _exl3_moe_checkpoint(tmp_path, cfg, expert_rates=_MIXED_RATES)
+    model, store = load_quantized_split(tmp_path, torch.float16)
+
+    class Program:
+        def __init__(self, graph):
+            self.graph = graph
+            self.program = SimpleNamespace(plan=SimpleNamespace(launches=[]))
+
+        def __call__(self, inputs):
+            feed = bind_constants(self.graph, {}) | {name: tensor.numpy() for name, tensor in inputs.items()}
+            result, _ = NumpyBackend().run(self.graph, input_data=feed)
+            return torch.from_numpy(np.array(result.outputs[self.graph.outputs[0]]))
+
+    def spelled(wrapper, example_args, argnames, dtype, *, trellis_specs=None, **_):
+        graph = gen_runner.trace_split(wrapper, tuple(example_args), None) if trellis_specs else None
+        if graph is not None:
+            spell_trellis_inputs(graph, trellis_specs)
+        return Program(graph), graph
+
+    monkeypatch.setattr(gen_runner, "_compile_split", spelled)
+    monkeypatch.setattr(roofline, "audit_boot_programs", lambda *args, **kwargs: {})
+    runner = gen_runner.EmmyGenRunner.from_model(model, expert_store=store, decode_bucket=0)
+    runner._dev_ready = True  # what ``_ensure_device`` places on the card stays on the host here
+    runner._program = Program
+
+    def launch(stack, xn, take, counts):
+        one, rows = runner._expert_tiers[stack["group"]]["one"], iter(xn[take])
+        outputs = [
+            one({"x": next(rows)[None], **{n: t[e] for n, t in stack["inputs"].items()}})
+            for e, count in enumerate(counts)
+            for _ in range(count)
+        ]
+        return torch.cat(outputs), torch.arange(len(outputs))
+
+    def run_slots(slots, xn, scores, shared):
+        runner._slot_partials.copy_(slots({"x": xn, "sel": runner._slot_sel}))
+
+    monkeypatch.setattr(runner, "_launch_experts", launch)
+    monkeypatch.setattr(runner, "_run_slots", run_slots)
+    return runner, store, ref, cfg
+
+
+def test_a_layer_whose_experts_differ_in_rate_serves_each_expert_at_its_own(tmp_path, monkeypatch):
+    """Experts at different rates share no code shape, so the loader stacks one tensor set per rate profile and the
+    runner compiles one program set per profile. Both the routed dispatch and the fixed-slot decode combine every row's
+    picks as the experts on their decoded weights do, whichever profile holds each pick."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+
+    runner, store, ref, cfg = _mixed_rate_runner(tmp_path, monkeypatch)
+    assert 1 not in store["layers"]
+    assert [experts for experts, _ in store["profiles"][1]] == [[0, 2], [1], [3]]
+    assert [tuple(inputs[n].shape[-1] for n in ("w_gate", "w_up", "w_down")) for _, inputs in store["profiles"][1]] == [
+        (32, 32, 40),
+        (40, 40, 32),
+        (48, 48, 40),
+    ]
+    (moe,) = (m for m in runner._moe if m is not None)
+    assert moe["num_experts"] == cfg.n_routed_experts and [p["group"] for p in moe["profiles"]] == [0, 1, 2]
+
+    # Every pair of experts in both orders, so a row's picks fall in one profile or in two.
+    pairs = [(a, b) for a in range(4) for b in range(4) if a != b]
+    assert cfg.num_experts_per_tok == 2
+    indices = torch.tensor(pairs)
+    scores = torch.rand(len(pairs), 2, dtype=torch.float16)
+    xn = torch.randn(len(pairs), cfg.hidden_size, dtype=torch.float16)
+
+    def expert(e, x):
+        gate, up, down = (ref[f"model.layers.1.mlp.experts.{e}.{proj}_proj.weight"].float() for proj in ("gate", "up", "down"))
+        return down @ (torch.nn.functional.silu(gate @ x) * (up @ x)) * cfg.routed_scaling_factor
+
+    expected = torch.stack(
+        [
+            sum(w * expert(e, x) for w, e in zip(row, picks, strict=True))
+            for row, picks, x in zip(scores.float(), pairs, xn.float(), strict=True)
+        ]
+    )
+    tolerance = {"rtol": 1e-2, "atol": 1e-2 * float(expected.abs().max())}
+
+    monkeypatch.setattr(runner, "_route", lambda moe, x, token_ids: (scores[: len(x)], indices[: len(x)]))
+    routed = runner._moe_combine(moe, xn)
+    torch.testing.assert_close(routed.float(), expected, **tolerance)
+
+    def at_every_expert(stack):
+        """A profile's stack at the every-expert length its program was compiled for, the channel vectors past the
+        profile's own experts NaN: a pick that read one would show."""
+        rest = torch.full((cfg.n_routed_experts - len(stack), *stack.shape[1:]), float("nan") if stack.is_floating_point() else 0)
+        return torch.cat([stack, rest.to(stack.dtype)])
+
+    for profile in moe["profiles"]:
+        slots = runner._expert_tiers[profile["group"]]["slots"]["plan"]
+        assert slots.nodes["w_down"].output.shape[0].as_static() == cfg.n_routed_experts
+        program, stacks = runner._program(slots), {n: at_every_expert(t) for n, t in profile["inputs"].items()}
+        profile["slots"] = lambda inputs, program=program, stacks=stacks: program(inputs | stacks)
+    runner._slot_sel = torch.zeros(2, dtype=torch.int64)
+    runner._slot_partials = torch.empty(2, cfg.hidden_size, dtype=torch.float16)
+    for row in range(len(pairs)):
+        monkeypatch.setattr(runner, "_route", lambda moe, x, token_ids, row=row: (scores[row : row + 1], indices[row : row + 1]))
+        slot = runner._moe_combine_slots(moe, xn[row : row + 1])
+        torch.testing.assert_close(slot.float(), expected[row : row + 1], **tolerance)
+
+
+def test_a_slots_plan_asks_for_the_memory_of_the_stack_it_reads():
+    """A rate profile's stack is shorter than the one its slot program was compiled for: the runtime's layout then asks
+    for that stack's bytes and leaves every other buffer as it was."""
+    import json
+
+    from emmy import emmy_runtime
+    from emmy.compiler.backend.plan import plan_from_graph, plan_to_dict
+    from emmy.compiler.context import Context
+    from emmy.compiler.graph import Graph, Tensor
+    from emmy.compiler.ir.base import InputOp
+    from emmy.compiler.ir.tensor.ir import GatherOp
+    from emmy.compiler.pipeline import CUDA_PASSES, Pipeline
+    from emmy.serving.gen_runner import _slots_plan_over
+
+    graph = Graph()
+    graph.add_node(InputOp(), [], Tensor("sel", (2,), "i64"), node_id="sel")
+    graph.add_node(InputOp(), [], Tensor("w", (8, 16), "f16"), node_id="w")
+    graph.add_node(GatherOp(axis=0), ["w", "sel"], Tensor("picked", (2, 16), "f16"), node_id="picked")
+    graph.inputs, graph.outputs = ["sel", "w"], ["picked"]
+    plan = plan_from_graph(Pipeline.build(CUDA_PASSES).run(graph, ctx=Context(compute_capability=(12, 0))))
+
+    def regions(plan):
+        return emmy_runtime.Program(json.dumps(plan_to_dict(plan))).layout({})["regions"]
+
+    whole, short = regions(plan), regions(_slots_plan_over(plan, {"w"}, 3))
+    changed = {name: (whole[name], short[name]) for name in whole if whole[name] != short[name]}
+    assert changed == {"input:w": (8 * 32, 3 * 32)}
+
+
+def test_experts_that_differ_in_rate_inside_a_layer_are_not_paged(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+
+    monkeypatch.setenv("EMMY_GEN_EXPERTS_GPU", "3")
+    with pytest.raises(NotImplementedError, match="layer 1: experts whose rates differ"):
+        _mixed_rate_runner(tmp_path, monkeypatch)
 
 
 def test_load_quantized_split_compress_trunk_leaves_the_trunk_coded(tmp_path):

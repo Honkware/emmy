@@ -618,6 +618,14 @@ contract lives in [native/ARCHITECTURE.md](native/ARCHITECTURE.md); vLLM remains
   stays per-group (a group's failed twin falls back to that group's symbolic program), but the fixed-slot tier is
   ALL-OR-NOTHING across groups (`_slots_ok`): a whole-step capture records one launch set for every layer, so a
   group left on the routed eager path would make the captured step wrong for its layers.
+  Experts may differ in rate inside one layer too. The loader then stacks them per rate profile (the store's
+  `profiles`), and each profile is an expert stack of its own with its own shape group. `_run_experts` launches each
+  profile's routed experts on that group's programs. The fixed-slot decode runs every profile's slot program on all k
+  picks and keeps each pick's partial from the profile that holds its expert, so the launch set stays fixed and the
+  step stays capture-legal; it costs one slot program per profile of the layer. A slot program is compiled once per
+  profile, for a stack of every expert, and each layer lends it the shorter stack it holds (`_slots_plan_over`): a pick
+  is the only expert index a kernel reads. A layer of one rate runs as before. Such a layer cannot be paged: a boot
+  whose `EMMY_GEN_EXPERTS_GPU` budget is below the expert count is refused.
 
   **EXL3 trunk.** Serving always requests the coded trunk from `load_quantized_split`; placeholder
   module parameters are never read. Birth-time spelling re-sources the traced constants from the

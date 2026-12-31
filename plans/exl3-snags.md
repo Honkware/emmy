@@ -65,14 +65,24 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
 - The symbolic serving twins fail the same way in `IndexMapOp.forward`.
 - Checks here spell the program at a static row count instead.
 
-### 9. Expert rates that differ inside one layer cannot be served
+### 9. Expert rates that differ inside one layer are served, but have not run on a card
 
-- Serving stacks all the experts of a layer into one tensor per weight, so every expert of a layer must share one
-  trellis width. Rates that differ from layer to layer are handled (a group of layers per expert signature).
-- `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-v2-2.50bpw` spends rates per expert: 18 distinct (gate, up, down) profiles over
-  10240 experts. On its real shapes the stack fails for 36 of 40 layers, the first at layer 3 (`[128, 32, 32]` at
-  expert 0 and `[128, 32, 40]` at expert 143).
-- Not changed. This is the main thing between Emmy and a current EXL3 model with expert layers.
+- Serving stacked all the experts of a layer into one tensor per weight, so every expert of a layer had to share one
+  trellis width. `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-v2-2.50bpw` spends rates per expert, and 36 of its 40 layers failed
+  to stack.
+- Now a layer has one stack per (gate, up, down) rate profile, and each profile runs its own programs. No weight is
+  re-encoded or padded; padding every expert to its layer's widest rate would take 1.47 times the code bytes.
+- On that model's shapes: 19 distinct profiles (18 beside the uniform 2-2-2 of layer 0), 240 stacks over the 40 layers,
+  up to 12 in one layer. Every layer has at least 210 of its 256 experts in one profile.
+- Checked on CPU: a synthetic mixed layer, and experts 0, 143 and 1 of layer 3 with their real tensors, match the
+  decoded weights through both dispatches (relative error 9e-4). The programs of a layer of one rate are unchanged.
+- Not checked: anything on a card, the lending of a short stack to a slot program and the whole-step capture among it.
+- Decode cost is open: the fixed-slot tier runs one program per profile of the layer, 6 on average here, each on all
+  the picks. The routed path runs only the experts a row picked, but cannot be captured. Measure both on a card.
+- A first boot compiles a program set per profile, 19 here (entry 1).
+- Paging the experts of such a layer is refused.
+- This model still does not load: entries 10 and 11. If entry 10 gives the coded experts a `slots_sum`, that program
+  sums its own picks and cannot be split by profile; a mixed layer needs the form that returns the partials.
 
 ### 10. A coded trunk has no form for the hyper-connection seam
 
