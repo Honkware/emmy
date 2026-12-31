@@ -58,6 +58,21 @@ def test_coded_head_rejects_ambiguous_marker_and_bad_storage():
         )
 
 
+def test_half_rate_coded_head_is_spelled():
+    """A head stored at a half rate is taken as a coded head and its program reads the trellis at the stored width;
+    the loader's tests hold the half-rate spelling to the decoded weight."""
+    tensors, _decoded = exl3_linear_tensors("lm_head", 256, 128, K=2.5, cb=2)
+    source = {name: tensor.numpy() for name, tensor in tensors.items()}
+    spec = Exl3HeadSpec.from_source(source, hidden_size=128, vocab_size=251, tensor_parallel_size=1, tied=False)
+    assert spec is not None and spec.bits == 2.5
+    graph = head_graph(spec)
+    graph.validate()
+    assert graph.nodes["lm_head_trellis"].output.shape == source["lm_head.trellis"].shape
+    source["lm_head.trellis"] = source["lm_head.trellis"][..., :20]
+    with pytest.raises(ValueError, match="does not encode a rate"):
+        Exl3HeadSpec.from_source(source, hidden_size=128, vocab_size=251, tensor_parallel_size=1, tied=False)
+
+
 @requires_cuda
 def test_coded_head_matches_decoded_weight_and_keeps_checkpoint_pointers():
     import torch

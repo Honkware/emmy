@@ -17,7 +17,8 @@ _NVFP4_HEAD_MARK = "lm_head.weight_scale_2"
 
 @dataclass(frozen=True)
 class Exl3HeadSpec:
-    bits: int
+    #: Bits per weight: whole, or a half rate (1.5, 2.5, 3.5).
+    bits: float
     codebook: int
     hidden_size: int
     stored_vocab_size: int
@@ -43,12 +44,14 @@ class Exl3HeadSpec:
         codebook = 2 if "lm_head.mul1" in source else 1 if "lm_head.mcg" in source else 0
         if codebook != 2:
             return None
+        from emmy.compiler.loader.exl3 import step_pair
+
         trellis = np.asarray(source["lm_head.trellis"])
         suh = np.asarray(source["lm_head.suh"])
         svh = np.asarray(source["lm_head.svh"])
-        if trellis.dtype != np.int16 or trellis.ndim != 3 or trellis.shape[-1] % 16:
+        if trellis.dtype != np.int16 or trellis.ndim != 3:
             raise ValueError(f"EXL3 coded lm_head has invalid trellis storage {trellis.dtype}{trellis.shape}")
-        bits = trellis.shape[-1] // 16
+        bits = step_pair(trellis.shape[-1], codebook) / 2
         stored_hidden, stored_vocab = trellis.shape[0] * 16, trellis.shape[1] * 16
         if suh.dtype != np.float16 or suh.shape != (stored_hidden,):
             raise ValueError(f"EXL3 coded lm_head has invalid suh storage {suh.dtype}{suh.shape}")
@@ -65,7 +68,7 @@ class Exl3HeadSpec:
         from emmy.compiler.loader.trellis import spell_factored_linear
 
         shapes = {
-            "trellis": ((self.hidden_size // 16, self.stored_vocab_size // 16, 16 * self.bits), "i16"),
+            "trellis": ((self.hidden_size // 16, self.stored_vocab_size // 16, int(16 * self.bits)), "i16"),
             "suh": ((self.hidden_size,), "f16"),
             "svh": ((self.stored_vocab_size,), "f16"),
         }
