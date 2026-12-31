@@ -18,6 +18,9 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
   second or less.
 - A golden removes the cost for every later compile, but recording one needs a first compile and a card. No EXL3
   golden is in the repository.
+- The programs serving compiles are far cheaper than a whole layer: the twin `pre1@b4` of the same model has 61 cut
+  options at about 1 s each and took every cut decision in 48 s. Its schedule ranking had not finished at 112 s, so
+  its full compile time is still unknown.
 
 ### 2. Normal form is slow on a body that holds the packed decode
 
@@ -82,6 +85,18 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
 
 - The model in entry 9 declares `model_type: qwen4_moe`. Transformers 5.19 knows the same module names as
   `qwen4_exp`. The check here ran on a copy of the config with the type renamed, equivalence assumed from the names.
+
+### 12a. The packed EXL3 head has no serving twin
+
+- A golden records twins, and the head program is not one, so a golden cannot cover the packed head. A boot under
+  `--strict-evidence` should stop there. Read from the code, not run.
+- No log line says the packed head or the stored embedding is in use; the sign is that `decoded the lm_head` is
+  absent.
+
+### 12b. No card test covers a half rate
+
+- `test_exl3_checkpoint_e2e_cuda` is always skipped, and the card tests for the head and the stacked experts run at
+  whole rates.
 
 ### 12. The repository already skips a test over the slow pick for coded experts
 
