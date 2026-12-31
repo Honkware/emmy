@@ -887,7 +887,10 @@ def _spell_expert_twins(name: str, graph: Graph, storage: dict, *, lead: tuple[i
         except ValueError:
             continue  # a different expert width/layout; another structural twin owns it
         seen.add(frozen)
-        rates = "-".join(f"{b:g}" for b in sorted({bits for _inp, bits, _spec in profile}))
+        # The one rate where the projections share it; gate, up, down where they differ, so two profiles that
+        # spend the same rates on different projections keep a name each.
+        bits = [bits for _inp, bits, _spec in profile]
+        rates = "-".join(f"{b:g}" for b in (bits if len(set(bits)) > 1 else bits[:1]))
         out[f"{name}@b{rates}"] = candidate
     if not out:
         raise ValueError(f"no coded routed-expert allocation matches serving twin {name!r}")

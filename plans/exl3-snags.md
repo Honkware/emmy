@@ -62,6 +62,32 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
 - The symbolic serving twins fail the same way in `IndexMapOp.forward`.
 - Checks here spell the program at a static row count instead.
 
+### 9. Expert rates that differ inside one layer cannot be served
+
+- Serving stacks all the experts of a layer into one tensor per weight, so every expert of a layer must share one
+  trellis width. Rates that differ from layer to layer are handled (a group of layers per expert signature).
+- `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-v2-2.50bpw` spends rates per expert: 18 distinct (gate, up, down) profiles over
+  10240 experts. On its real shapes the stack fails for 36 of 40 layers, the first at layer 3 (`[128, 32, 32]` at
+  expert 0 and `[128, 32, 40]` at expert 143).
+- Not changed. This is the main thing between Emmy and a current EXL3 model with expert layers.
+
+### 10. A coded trunk has no form for the hyper-connection seam
+
+- `build_moe_split_wrapper` raises `the hyper-connection seam has no coded-trunk or float32-residual form` for any
+  EXL3 checkpoint of that architecture, also where the weights the seam compiles are stored dense, as here.
+- The EXL3 form of the expert module has no `slots_sum`, which the summed slot program of that architecture asks for.
+- Both read from the code and met when building twins for the model in entry 9; the full load was not run.
+
+### 11. A checkpoint may name an architecture Transformers does not know
+
+- The model in entry 9 declares `model_type: qwen4_moe`. Transformers 5.19 knows the same module names as
+  `qwen4_exp`. The check here ran on a copy of the config with the type renamed, equivalence assumed from the names.
+
+### 12. The repository already skips a test over the slow pick for coded experts
+
+- `test_laguna_coded_expert_inputs_are_spelled_per_allocation_profile` is skipped with `global greedy ranking still
+  traverses the full coded-expert schedule space`. It is the cost of entry 1, seen on the expert program.
+
 ## Fixed on this branch
 
 ### 7. A half bit rate was read as the whole rate below it
@@ -78,6 +104,13 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
 - Now the file decides: a stored coded head is the head, packed, and the runner keeps the embedding it loaded.
 - The loading tests for this need vLLM, which `make setup` does not install, so they are skipped in a default
   environment. They were run here in a separate environment with vLLM 0.23.
+
+### 13. Two expert profiles could share one twin name
+
+- A twin was named by the sorted set of its rates, so gate and up at 2.5 with down at 3 and gate and up at 3 with
+  down at 2.5 were both `b2.5-3`, and the later one silently replaced the earlier. The model in entry 9 lost 5 of
+  its 18 profiles that way.
+- A twin is now named by its one rate, or by the rates in gate, up, down order where they differ.
 
 ## Environment, not Emmy
 

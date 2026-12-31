@@ -179,7 +179,8 @@ contract lives in [native/ARCHITECTURE.md](native/ARCHITECTURE.md); vLLM remains
   otherwise trace dense weights the checkpoint does not hold and write them under its name, a twin whose kernels
   serving never runs and nothing in the file to say so.
   Coded routed experts are spelled weight-free so the golden records the program serving deploys, not the f16 GEMM the
-  trace promised: EXL3 from the allocation sidecar (`…@b4`, one twin per rate profile; a half rate as written, `b2.5`),
+  trace promised: EXL3 from the allocation sidecar (`...@b4`, one twin per rate profile; a half rate as written,
+  `b2.5`; gate, up and down in that order where an expert's rates differ, `b2-2-3`),
   fp8 from the config's `quantization_config` alone (`loader.quant.fp8_weight_profile`: format token,
   `weight_block_size`, skip patterns;
   `…@f8e4m3` carries `w_gate_up` / `w_down` as bits + block scales tiled over the traced weight shapes), with the

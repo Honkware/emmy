@@ -779,6 +779,32 @@ def test_laguna_coded_expert_inputs_are_spelled_per_allocation_profile():
     assert "trellis" not in active_ir.lower() and "exl3" not in active_ir.lower()
 
 
+def test_expert_profiles_with_the_same_rates_in_another_order_keep_twins_of_their_own():
+    """Two experts that spend the same rates on different projections are two programs, and each keeps a name: the
+    rates in gate, up, down order where they differ, the one rate where they do not."""
+    torch = pytest.importorskip("torch")
+    import torch.nn as nn
+
+    from emmy.serving.gen_runner import trace_split
+
+    class Expert(nn.Module):
+        def forward(self, x, w_gate, w_up, w_down):
+            return nn.functional.linear(nn.functional.silu(nn.functional.linear(x, w_gate)) * nn.functional.linear(x, w_up), w_down)
+
+    h = inter = 128
+    graph = trace_split(
+        Expert(), tuple(torch.zeros(shape, dtype=torch.float16) for shape in ((1, h), (inter, h), (inter, h), (h, inter))), None
+    )
+    storage = {}
+    for expert, rates in enumerate(((2, 2, 3), (3, 3, 2), (2, 2, 2))):
+        for proj, bits in zip(("gate_proj", "up_proj", "down_proj"), rates, strict=True):
+            base = f"model.layers.1.mlp.experts.{expert}.{proj}"
+            storage[base] = _entry(base, 128, 128, bits)
+    twins = _spell_expert_twins("expert1", graph, storage)
+    assert set(twins) == {"expert1@b2-2-3", "expert1@b3-3-2", "expert1@b2"}
+    assert tuple(d.as_static() for d in twins["expert1@b3-3-2"].nodes["w_down"].output.shape)[-1] == 32
+
+
 def test_symbolic_laguna_coded_expert_preserves_the_token_dim():
     """The any-width serving twin keeps ``num_tokens`` symbolic through all three factors."""
     torch = pytest.importorskip("torch")
