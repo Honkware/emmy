@@ -37,7 +37,18 @@ def _direct_trellis_schedule() -> dict[str, str]:
 
 def _random_trellis(kt, nt, K):
     """Any random int16 words form a valid circular code stream — the format has no invalid bytes."""
-    return rng.integers(-(2**15), 2**15, (kt, nt, 16 * K)).astype(np.int16)
+    return rng.integers(-(2**15), 2**15, (kt, nt, int(16 * K))).astype(np.int16)
+
+
+# Every rate exllamav3 writes: whole bits 1..8, and the half steps (mul1 codebook only).
+_HALF_RATES = (1.5, 2.5, 3.5)
+_RATES = (*range(1, 9), *_HALF_RATES)
+
+
+def _step_bits(K):
+    """Fresh bits of each of the 256 steps: K, or at a half rate ``K - 0.5`` and ``K + 0.5`` in turn
+    (``frac_d`` under mask 0xAAAA in exllamav3's ``frac.cu``: the odd steps carry the extra bit)."""
+    return [int(K) + (t & 1 if K != int(K) else 0) for t in range(256)]
 
 
 # ===================================================================
@@ -47,14 +58,15 @@ def _random_trellis(kt, nt, K):
 
 def _ref_windows(tile_u16, K):
     """Bitwise window reference: expand the stream to individual bits, read each window MSB-first."""
-    u32 = [int(tile_u16[2 * i]) | (int(tile_u16[2 * i + 1]) << 16) for i in range(8 * K)]
-    nbits = 256 * K
+    nbits = int(256 * K)
+    u32 = [int(tile_u16[2 * i]) | (int(tile_u16[2 * i + 1]) << 16) for i in range(nbits // 32)]
     bits = [(u32[j // 32] >> (31 - j % 32)) & 1 for j in range(nbits)]
-    wins = []
-    for t in range(256):
+    wins, end = [], 0
+    for fresh in _step_bits(K):
+        end += fresh
         w = 0
         for b in range(16):
-            w = (w << 1) | bits[((t + 1) * K - 16 + b) % nbits]
+            w = (w << 1) | bits[(end - 16 + b) % nbits]
         wins.append(w)
     return np.array(wins, dtype=np.uint16)
 
@@ -96,7 +108,7 @@ def _ref_decode_tile(tile_i16, K, cb):
 # ===================================================================
 
 
-@pytest.mark.parametrize("K", range(1, 9))
+@pytest.mark.parametrize("K", _RATES)
 def test_windows_match_bitwise_reference(K):
     tr = _random_trellis(2, 3, K)
     wins = trellis_windows(tr)
@@ -105,19 +117,35 @@ def test_windows_match_bitwise_reference(K):
             np.testing.assert_array_equal(wins[i, j], _ref_windows(tr[i, j].view(np.uint16), K))
 
 
-@pytest.mark.parametrize("K", range(1, 9))
+@pytest.mark.parametrize("K", _RATES)
 def test_windows_overlap_invariant(K):
-    """Tail-biting: window(t) >> K == window(t-1) mod 2^(16-K), circularly (t=0 wraps to t=255)."""
+    """Tail-biting: a window past its fresh bits is the window before it, circularly (t=0 wraps to t=255)."""
     wins = trellis_windows(_random_trellis(3, 2, K)).astype(np.uint32)
     prev = np.roll(wins, 1, axis=-1)
-    np.testing.assert_array_equal(wins >> K, prev & ((1 << (16 - K)) - 1))
+    fresh = np.array(_step_bits(K))
+    np.testing.assert_array_equal(wins >> fresh, prev & ((1 << (16 - fresh)) - 1))
 
 
-@pytest.mark.parametrize("K", range(1, 9))
+@pytest.mark.parametrize("K", _RATES)
 def test_pack_roundtrip_byte_exact(K):
     """unpack → repack reproduces the stored int16 words exactly — pins every bit's placement."""
     tr = _random_trellis(2, 3, K)
     np.testing.assert_array_equal(pack_trellis(trellis_windows(tr), K), tr)
+
+
+@pytest.mark.parametrize("K", _HALF_RATES)
+def test_half_rate_tile_is_what_exllamav3_packs(K):
+    """A half-rate tile repacks to the words ``pack_trellis_frac_kernel`` (exllamav3 ``frac.cu``) writes."""
+    tr = _random_trellis(1, 2, K)
+    wins = trellis_windows(tr)
+    for j in range(2):
+        words, pos = [0] * int(8 * K), 0
+        for i in range(256):
+            fresh = int(K) + ((0xAAAA >> (i & 15)) & 1)
+            for bit in reversed(range(fresh)):
+                words[pos >> 5] |= ((int(wins[0, j, i]) >> bit) & 1) << (31 - (pos & 31))
+                pos += 1
+        np.testing.assert_array_equal(np.array(words, dtype=np.uint32).view(np.int16), tr[0, j])
 
 
 def test_trellis_validation_errors():
@@ -125,13 +153,14 @@ def test_trellis_validation_errors():
         trellis_windows(np.zeros((4, 32), dtype=np.int16))
     with pytest.raises(ValueError, match="int16"):
         trellis_windows(np.zeros((1, 1, 32), dtype=np.int32))
-    with pytest.raises(ValueError, match="integer K"):
-        trellis_windows(np.zeros((1, 1, 24), dtype=np.int16))  # 24 = 16*1.5
-    with pytest.raises(ValueError, match="integer K"):
-        trellis_windows(np.zeros((1, 1, 16 * 9), dtype=np.int16))  # K = 9
+    for words in (20, 16 * 9, 72, 0):  # K = 1.25, 9, 4.5, 0
+        with pytest.raises(ValueError, match="does not encode a rate"):
+            trellis_windows(np.zeros((1, 1, words), dtype=np.int16))
+    with pytest.raises(ValueError, match="mul1"):
+        decode_trellis(np.zeros((1, 1, 40), dtype=np.int16), cb=0)  # K = 2.5 under codebook 0
     with pytest.raises(ValueError, match="last dim must be 256"):
         pack_trellis(np.zeros((2, 2, 128), dtype=np.uint16), 2)
-    with pytest.raises(ValueError, match=r"K must be in \[1, 8\]"):
+    with pytest.raises(ValueError, match="does not encode a rate"):
         pack_trellis(np.zeros((2, 2, 256), dtype=np.uint16), 9)
 
 
@@ -167,7 +196,7 @@ def test_codebook_rejects_unknown_id():
 # ===================================================================
 
 
-@pytest.mark.parametrize(("K", "cb"), [(2, 0), (6, 0), (2, 1), (3, 2), (5, 2)])
+@pytest.mark.parametrize(("K", "cb"), [(2, 0), (6, 0), (2, 1), (3, 2), (5, 2), (1.5, 2), (2.5, 2), (3.5, 2)])
 def test_decode_trellis_matches_scalar_reference(K, cb):
     """Vectorized decode == the scalar per-tile reference (windows, codebook, placement), exactly.
     K=2/3/4/5/6 cover the EXL3 rates used by the qualified Laguna and GLM checkpoints."""
@@ -838,6 +867,22 @@ def test_spell_trellis_marker_selects_codebook(tmp_path, cb):
     g, _ref = _spelled_exl3(tmp_path, cb=cb)
     values = {nn.op.value for nn in g.nodes.values() if isinstance(nn.op, ConstantOp) and nn.op.value is not None}
     assert (0xCBAC1FED if cb == 1 else 0x83DCD12D) in values
+
+
+@pytest.mark.parametrize("K", _HALF_RATES)
+def test_spelled_half_rate_linear_matches_the_decoded_weight(tmp_path, K):
+    g, ref = _spelled_exl3(tmp_path, K=K, cb=2)
+    _assert_factored_linear_close(g, _bind_and_run_spelled(g, tmp_path), ref)
+
+
+def test_spell_trellis_rejects_a_half_rate_outside_mul1(tmp_path):
+    from emmy.compiler.loader.quant import spell_trellis_constants
+
+    tensors, _ref = exl3_linear_tensors("layer", 256, 128, K=2.5, cb=2)
+    del tensors["layer.mul1"]
+    _write_exl3_checkpoint(tmp_path, tensors)
+    with pytest.raises(ValueError, match="mul1"):
+        spell_trellis_constants(_linear_graph((256, 128)), str(tmp_path))
 
 
 def test_spell_trellis_is_idempotent(tmp_path):
