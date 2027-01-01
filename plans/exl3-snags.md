@@ -125,9 +125,9 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
   needs the fork's compiled build, a card and the full weights.
 - The table takes 19.4 GiB of host memory across the ranks, where values took 38 GiB on the device. The
   fork's refusal of a table that is not FP8 on a card older than Ampere no longer applies to it.
-- Open: the release name. Transformers 5.19 and the fork do not know `qwen4_moe`, so vLLM stops at the config, before
-  any weight, and `emmy serve` cannot read the config either and so leaves out the overrides an EXL3 model needs
-  (entry 11).
+- The release name no longer stops the config (entry 11). Checked on CPU with the model's real `config.json`: stock
+  vLLM 0.23 builds its model config, also with the fork's own `qwen4_exp` config class put in its registry. Not checked:
+  the fork's compiled build.
 - Open: the multi-token-prediction head. It is coded too (attention and shared expert at 4 bits, 256 experts at 2) and
   is not in the allocation file, so it has no twins. Emmy serves only the Qwen3.5 heads; this one runs as the fork's
   own draft model, whose loader reads no EXL3. Serving without speculative decoding does not read it.
@@ -167,10 +167,12 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
   config defaults, and exllamav3 1.7.6 says the same. By the file's headers, all 1226 trunk tensors stored dense or as
   a coded linear match the `qwen4_exp` module tree in name and shape.
 - The config is now read as `qwen4_exp`, with the `qwen4_moe` defaults for what the file leaves out.
-- When the pin moves to a Transformers that knows `qwen4_moe`, the config will load under that name again and the
-  checks for `qwen4_exp_text` will not match. The twin test for the release name fails then.
-- `emmy serve` probes the config on its own path and still does not know the name, and the 1Cat fork does not either
-  (entry 15).
+- `emmy serve` and vLLM itself failed on the name too: the command left out the overrides an EXL3 model needs, and
+  vLLM stopped at the config. The name is now changed in one place, where Transformers reads `config.json`, which Emmy
+  and vLLM both go through. The plugin installs it in every vLLM process.
+- When the pin moves to a Transformers that knows `qwen4_moe`, the rename does nothing, the config loads under that name
+  again and the checks for `qwen4_exp_text` will not match. Nothing stops a boot over it: the release name tests fail
+  then, so look at them when moving the pin or the Transformers of a serving image.
 
 ### 13. Two expert profiles could share one twin name
 

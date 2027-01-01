@@ -180,7 +180,7 @@ def _hf_config(model: str, vllm_args: list[str], *, local: bool = True):
     resolve its runner. ``--trust-remote-code`` / ``--revision`` forward so custom-code
     checkpoints still probe. Every caller treats a ``None`` as "no special case"."""
     try:
-        from transformers import AutoConfig  # noqa: PLC0415
+        from emmy.compiler.trace.huggingface import auto_config  # noqa: PLC0415
 
         kwargs = {"local_files_only": True} if local else {}
         if _has_flag(vllm_args, "--trust-remote-code"):
@@ -188,7 +188,7 @@ def _hf_config(model: str, vllm_args: list[str], *, local: bool = True):
         revision = _flag_value(vllm_args, "--revision", "")
         if revision:
             kwargs["revision"] = revision
-        return AutoConfig.from_pretrained(model, **kwargs)
+        return auto_config(model, **kwargs)
     except Exception:  # noqa: BLE001 — any probe failure: let the serve proceed un-special-cased
         return None
 

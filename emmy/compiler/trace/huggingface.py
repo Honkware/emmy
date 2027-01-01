@@ -12,7 +12,7 @@ import logging
 import re
 import sys
 from dataclasses import replace
-from functools import partial
+from functools import partial, wraps
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -2010,37 +2010,57 @@ _EXL3_EXPERT_LEAF = {"trellis": "", "suh": "_suh", "svh": "_svh"}
 _PER_EXPERT_LEAF = {"weight": "", "weight_scale_inv": "_scale", "weight_scale": "_scale", "weight_scale_2": "_scale_2"}
 
 
-#: Architectures published under a name the pinned Transformers does not know, each the known config class beside it with
-#: other defaults. Transformers' later ``qwen4_moe`` classes are the ``qwen4_exp`` ones, but for these defaults.
+#: Architectures published under a name the pinned Transformers does not know, each with the type it knows them as and
+#: the defaults that differ. Transformers' later ``qwen4_moe`` classes are the ``qwen4_exp`` ones, but for these defaults.
 _RELEASED_AS = {
-    "qwen4_moe": ("Qwen4ExpConfig", {}),
+    "qwen4_moe": ("qwen4_exp", {}),
     "qwen4_moe_text": (
-        "Qwen4ExpTextConfig",
+        "qwen4_exp_text",
         {"indexer_n_heads": 4, "indexer_kv_heads": 1, "indexer_head_dim": 256, "indexer_budget": 2048, "indexer_compress_ratio": 4},
     ),
-    "qwen4_moe_vision": ("Qwen4ExpVisionConfig", {"out_hidden_size": 2048}),
+    "qwen4_moe_vision": ("qwen4_exp_vision", {"out_hidden_size": 2048}),
 }
 
 
+def read_release_names() -> None:
+    """Have this process read a config that declares a release name (:data:`_RELEASED_AS`) as the type Transformers
+    knows it by, with the release's defaults for what the file leaves out.
+
+    It wraps ``PreTrainedConfig.get_config_dict``, the one read under both ``AutoConfig`` and vLLM's config parser. A
+    class registered under the release name would not do: vLLM picks its own config class by the declared type, and the
+    1Cat fork has one for ``qwen4_exp`` that its modules need. A name Transformers itself knows is left to it."""
+    from transformers import PreTrainedConfig  # noqa: PLC0415
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES  # noqa: PLC0415
+
+    read = PreTrainedConfig.get_config_dict.__func__
+    if getattr(read, "reads_release_names", False):
+        return
+
+    def rename(config: dict) -> None:
+        for value in config.values():
+            if isinstance(value, dict):
+                rename(value)
+        declared = config.get("model_type")
+        if declared in _RELEASED_AS and declared not in CONFIG_MAPPING_NAMES:
+            known, defaults = _RELEASED_AS[declared]
+            config.update({**defaults, **config, "model_type": known})
+
+    @wraps(read)
+    def get_config_dict(cls, *args, **kwargs):
+        config, unused = read(cls, *args, **kwargs)
+        rename(config)
+        return config, unused
+
+    get_config_dict.reads_release_names = True
+    PreTrainedConfig.get_config_dict = classmethod(get_config_dict)
+
+
 def auto_config(model, **kwargs):
-    """``AutoConfig.from_pretrained``, which also loads an architecture under its release name (:data:`_RELEASED_AS`)
-    as the class Transformers has for it."""
-    import transformers  # noqa: PLC0415
+    """``AutoConfig.from_pretrained``, which also loads an architecture under its release name."""
+    from transformers import AutoConfig  # noqa: PLC0415
 
-    try:
-        return transformers.AutoConfig.from_pretrained(model, **kwargs)
-    except ValueError as e:
-        if not any(f"`{name}`" in str(e) for name in _RELEASED_AS):
-            raise
-
-    def known(config: dict) -> dict:
-        config = {key: known(value) if isinstance(value, dict) else value for key, value in config.items()}
-        if (released := _RELEASED_AS.get(config.get("model_type"))) is None:
-            return config
-        return {**released[1], **config, "model_type": getattr(transformers, released[0]).model_type}
-
-    config, _ = transformers.PreTrainedConfig.get_config_dict(model, **kwargs)
-    return getattr(transformers, _RELEASED_AS[config["model_type"]][0]).from_dict(known(config))
+    read_release_names()
+    return AutoConfig.from_pretrained(model, **kwargs)
 
 
 def _auto_config_from_pretrained(model_dir, **kwargs):

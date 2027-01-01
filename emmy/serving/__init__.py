@@ -10,12 +10,16 @@ package never pulls in vllm (or CUDA) by itself.
 def register() -> None:
     from vllm import ModelRegistry
 
+    from emmy.compiler.trace.huggingface import read_release_names
     from emmy.logging_setup import ensure_plugin_logging
 
     # Under the bare vLLM entrypoint nothing handles emmy's INFO records (the CLI's
     # root-logger setup never ran) — the serving runners' boot/pack lines would vanish
     # from docker logs, and the gemma4 verify gate greps them there.
     ensure_plugin_logging()
+
+    # vLLM loads the model config before any Emmy class is asked for.
+    read_release_names()
 
     # vLLM 0.23 dummy-run seq lens exceed max_model_len for capture sizes above it,
     # overrunning the block table (capture-warmup illegal access); see vllm_patches.

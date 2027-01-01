@@ -477,6 +477,29 @@ def test_serve_cmd_generate_nulls_the_quantization_config_for_nvfp4(tmp_path):
     assert json.loads(cmd[cmd.index("--hf-overrides") + 1]) == {"architectures": ["EmmyGenModel"], "quantization_config": None}
 
 
+def test_serve_cmd_generate_is_the_same_under_an_architectures_release_name(tmp_path):
+    """An EXL3 Qwen4 checkpoint declares ``qwen4_moe``, which Transformers does not know. The probe reads it as the
+    ``qwen4_exp`` it is, so the command keeps the override that hides the EXL3 config from vLLM, the class for Gated
+    DeltaNet layers and the capture sizes of an expert model."""
+    pytest.importorskip("transformers.models.qwen4_exp")
+
+    from tests.serving.helpers import QWEN4_EXP_TINY
+
+    path = tmp_path / "config.json"
+    config = {
+        "model_type": "qwen4_exp",
+        "architectures": ["Qwen4ExpForConditionalGeneration"],
+        "text_config": {"model_type": "qwen4_exp_text", **QWEN4_EXP_TINY},
+        "vision_config": {"model_type": "qwen4_exp_vision", "depth": 1},
+        "quantization_config": {"quant_method": "exl3", "bits": 2.5},
+    }
+    path.write_text(json.dumps(config))
+    known = build_serve_cmd(str(tmp_path), stock=False, vllm_args=[], generate=True)
+    assert json.loads(known[known.index("--hf-overrides") + 1]) == {"architectures": ["EmmyGenHybridModel"], "quantization_config": None}
+    path.write_text(path.read_text().replace("qwen4_exp", "qwen4_moe").replace("Qwen4Exp", "Qwen4Moe"))
+    assert build_serve_cmd(str(tmp_path), stock=False, vllm_args=[], generate=True) == known
+
+
 def test_serve_cmd_generate_honors_explicit_batched_tokens():
     cmd = build_serve_cmd(MODEL, stock=False, vllm_args=["--max-num-batched-tokens", "2048"], generate=True)
     assert cmd.count("--max-num-batched-tokens") == 1  # the user's, no added default

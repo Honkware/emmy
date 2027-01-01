@@ -28,7 +28,10 @@ contract lives in [native/ARCHITECTURE.md](native/ARCHITECTURE.md); vLLM remains
   the model classes it calls `ensure_plugin_logging()` (`emmy/logging_setup.py`): under a bare vLLM entrypoint
   nothing handles emmy's INFO records, which would silence the runners' boot/pack lines in `docker logs` — the
   gemma4 image's verify gate greps the "pack hit" line there (no-op when logging is already configured, e.g. the
-  `emmy` CLI).
+  `emmy` CLI). It also has vLLM load an architecture published under a name Transformers does not know:
+  `read_release_names` (`compiler/trace/huggingface.py`) renames the declared type where Transformers reads
+  `config.json`, so vLLM picks the class it has for the known type (the 1Cat fork's own, where it has one). Emmy's own
+  reads go through the same rename (`auto_config`). A name the installed Transformers knows is left alone.
 - `vllm_model.py` — `EmmyEmbedModel` (the only module importing vllm). An `nn.Module` with **no parameters**:
   `is_pooling_model = True`, `IsAttentionFree` (no vLLM `Attention` layers → V1 builds an empty KV-cache spec),
   `attn_type = "encoder_only"` (vLLM disables chunked prefill → every request reaches `forward` whole),
@@ -212,8 +215,8 @@ contract lives in [native/ARCHITECTURE.md](native/ARCHITECTURE.md); vLLM remains
   shared expert on the streams, returning the same three tensors. The n-gram PLE on layer 2 adds to the carrier ahead
   of `pre`, outside the twins, so every layer folds into the one profile. An EXL3 checkpoint of it that stores the
   gated residuals and the shared expert dense keeps `pre` and `post` as traced, and its expert twins are coded. Qwen4
-  publishes the same architecture as `qwen4_moe`; `auto_config` in `compiler/trace/huggingface.py` reads its config as
-  `qwen4_exp`.
+  publishes the same architecture as `qwen4_moe`, and every config read takes that name as `qwen4_exp`
+  (`read_release_names`, under `__init__.py` above).
   For EXL3 checkpoints the loader-only allocation inventory supplies exact sibling shapes and
   provenance; `loader/trellis.py` spells those weights as generic tensor algebra before capture.
   Distinct allocation profiles may still produce distinct inventory rows, but no checkpoint-specific

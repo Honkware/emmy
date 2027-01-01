@@ -559,6 +559,20 @@ def test_a_config_under_an_architectures_release_name_loads_as_the_known_type(tm
         _auto_config_from_pretrained(tmp_path)
 
 
+def test_a_release_name_transformers_knows_is_left_to_it(tmp_path, monkeypatch):
+    """A Transformers that has the release name's own classes reads the config as they do."""
+    transformers = pytest.importorskip("transformers")
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
+
+    from emmy.compiler.trace.huggingface import read_release_names
+
+    (tmp_path / "config.json").write_text('{"model_type": "qwen4_moe"}')
+    read_release_names()
+    assert transformers.PreTrainedConfig.get_config_dict(tmp_path)[0]["model_type"] == "qwen4_exp"
+    monkeypatch.setitem(CONFIG_MAPPING_NAMES, "qwen4_moe", "Qwen4MoeConfig")
+    assert transformers.PreTrainedConfig.get_config_dict(tmp_path)[0]["model_type"] == "qwen4_moe"
+
+
 def test_quantized_twin_constructs_directly_in_trace_dtype(monkeypatch, tmp_path):
     """Large quantized twins must never allocate an fp32 model before converting it.
 
