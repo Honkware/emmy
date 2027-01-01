@@ -44,7 +44,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from emmy.compiler.loader.exl3 import coded_tensor_storage
-from emmy.serving.coded_head import Nvfp4HeadSpec, head_graph, nvfp4_head_stored
+from emmy.serving.coded_head import Exl3HeadSpec, Nvfp4HeadSpec, exl3_head_shapes, head_graph, nvfp4_head_stored
 from emmy.serving.release import EXPERT_GROUP, EXPERT_PREFILL_M, SUMMED_SLOT_ROWS, slot_widths
 
 if TYPE_CHECKING:
@@ -320,7 +320,7 @@ def capture_twin_graphs(
     the head's layer is a full-attention
     layer of the trunk's shape, whose twins the trunk's carry, unless a coded checkpoint stores the head dense: its
     layer then has twins of its own (``pre16-mtp``). A checkpoint whose output head serving keeps coded
-    (NVFP4, untied, one rank) adds the head program (``head-sym``), and an untied table ``embed_gpu`` pages (fewer
+    (on one rank, EXL3 or untied NVFP4) adds the head program (``head-sym``), and an untied table ``embed_gpu`` pages (fewer
     pages than the table's on the device, ``EMMY_GEN_EMBED_GPU``) adds its gather (``embed-sym``). ``images`` adds the
     vision tower's programs (``tower256-pre``; :func:`~emmy.serving.vision_tower.tower_twins`)."""
     import torch  # noqa: PLC0415
@@ -422,11 +422,11 @@ def capture_twin_graphs(
         builds, the fixed-slot decode program and, on sliced experts, the grouped prefill programs."""
         transposed = moe_expert_layout(parts[1])[0]
 
-        def spell(name, graph, lead=()):
+        def spell(name, graph, lead=(), mixed=None):
             """Record one expert program, its weights spelled in the checkpoint's coding (``lead``: a stacked expert
-            axis)."""
+            axis; ``mixed``: :func:`_spell_expert_twins`)."""
             if storage:
-                graphs.update(_spell_expert_twins(name, graph, storage, lead=lead))
+                graphs.update(_spell_expert_twins(name, graph, storage, lead=lead, mixed=mixed))
             elif mxfp4 is not None:
                 # BEFORE fp8: a checkpoint can declare an fp8 trunk beside natively MXFP4
                 # routed experts (DeepSeek V4), and the experts are what this twin records.
@@ -456,22 +456,23 @@ def capture_twin_graphs(
         top_k = int(getattr(text, "num_experts_per_tok", 0) or 0)
         chunk = slot_width if expert_slices > 1 and slot_width > 1 and not transposed else 1
         # A Qwen4Exp program of up to ``SUMMED_SLOT_ROWS`` rows also weights its picks by the router's scores, sums
-        # them and adds the shared expert's output: the layer's routed sum (``ExpertFFN.slots_sum``).
+        # them and adds the shared expert's output: the layer's routed sum (``ExpertFFN.slots_sum``). Where a layer's
+        # experts differ in rate, each rate profile holds only some of the picks and returns their partials instead
+        # (``expert-slots-partials``).
         qwen4_exp = getattr(text, "model_type", None) == "qwen4_exp_text"
         for rows in (1, *slot_widths(chunk)) if top_k else ():
-            summed = qwen4_exp and rows <= SUMMED_SLOT_ROWS
+            forms = [("slots", "", None)]
+            if qwen4_exp and rows <= SUMMED_SLOT_ROWS:
+                forms = [("slots_sum", "", False), ("slots", "-partials", True)] if storage else [("slots_sum", "", None)]
             count = int(parts[1].gate_up_proj.shape[0])
             one = _expert_examples(parts[1], rows, hidden, td, split_gate_up=bool(storage))
             picks = (top_k,) if rows == 1 else (rows, top_k)
-            sums = [torch.zeros(picks, dtype=td), torch.zeros(rows, hidden, dtype=td)] if summed else []
-            stacked = [
-                one[0],
-                torch.zeros(picks, dtype=torch.int64),
-                *sums,
-                *(torch.zeros((count, *a.shape), dtype=a.dtype) for a in one[1:]),
-            ]
-            graph = trace_split(build_moe_slots_wrapper(expert_w, "slots_sum" if summed else "slots"), stacked, None)
-            spell(f"expert-slots{rows if rows > 1 else ''}{suffix}", graph, (count,))
+            stacks = [torch.zeros((count, *a.shape), dtype=a.dtype) for a in one[1:]]
+            for form, tag, mixed in forms:
+                sums = [torch.zeros(picks, dtype=td), torch.zeros(rows, hidden, dtype=td)] if form == "slots_sum" else []
+                examples = [one[0], torch.zeros(picks, dtype=torch.int64), *sums, *stacks]
+                graph = trace_split(build_moe_slots_wrapper(expert_w, form), examples, None)
+                spell(f"expert-slots{rows if rows > 1 else ''}{tag}{suffix}", graph, (count,), mixed)
         # The grouped prefill programs on sliced experts, for a boot with an any-width program: one launch over
         # ``EXPERT_GROUP`` experts, each against a block of its routed rows (``x[G, R, H]``, ``sel[G]``), gathered from
         # the same E-stacked tensors. Blocks of ``EXPERT_PREFILL_M`` rows carry the experts routed more rows than the
@@ -591,10 +592,15 @@ def capture_twin_graphs(
             emit_halves(head, *build_attention_split_wrapper(head), "-mtp", None)
     if storage:
         graphs = _spell_coded_twins(graphs, storage, layer_scopes=layer_scopes)
+        # The output head serving keeps coded (``CodedHead``): one any-width program over its codes.
+        if "lm_head" in storage:
+            source = exl3_head_shapes(storage["lm_head"])
+            spec = Exl3HeadSpec.from_source(source, hidden_size=hidden, vocab_size=vocab, tensor_parallel_size=expert_slices)
+            if spec is not None:
+                graphs["head-sym"] = head_graph(spec)
     elif coded_weights:
         graphs = _spell_checkpoint_twins(graphs, model, revision, layer_scopes)
-        # The output head serving keeps coded (``CodedHead``): one any-width program over its NVFP4 codes, spelled from
-        # the checkpoint as the trunk's linears are.
+        # An NVFP4 head is the same program over its own codes, spelled from the checkpoint as the trunk's linears are.
         if nvfp4_head_stored(_weight_names(model, revision)):
             from emmy.compiler.loader.safetensors import _resolve_model_dir  # noqa: PLC0415
 
@@ -852,9 +858,19 @@ def _spell_mxfp4_expert_twins(name: str, graph: Graph, patterns: list[str], laye
     return {f"{name}@mxfp4": spelled}
 
 
-def _spell_expert_twins(name: str, graph: Graph, storage: dict, *, lead: tuple[int, ...] = ()) -> dict[str, Graph]:
+def _rates_label(bits) -> str:
+    """The rates a coded twin is named by: the one rate where its linears share it, else each linear's in order, so two
+    profiles that spend the same rates on different linears keep a name each."""
+    bits = list(bits)
+    return "-".join(f"{b:g}" for b in (bits if len(set(bits)) > 1 else bits[:1]))
+
+
+def _spell_expert_twins(
+    name: str, graph: Graph, storage: dict, *, lead: tuple[int, ...] = (), mixed: bool | None = None
+) -> dict[str, Graph]:
     """Spell each distinct EXL3 routed-expert allocation profile into input-sourced twins. ``lead`` is the stacked
-    expert axis of the slots twin, which every expert's codes carry ahead of their own shape."""
+    expert axis of the slots twin, which every expert's codes carry ahead of their own shape. ``mixed`` takes only the
+    profiles of the layers whose experts differ in rate (``True``) or share one profile (``False``), and may find none."""
     from emmy.compiler.loader.quant import spell_trellis_inputs  # noqa: PLC0415
 
     groups: dict[tuple[str, int, int], dict[str, str]] = {}
@@ -867,9 +883,15 @@ def _spell_expert_twins(name: str, graph: Graph, storage: dict, *, lead: tuple[i
         if proj in {"gate_proj", "up_proj", "down_proj"}:
             groups.setdefault((head, int(fields[0]), int(fields[3])), {})[proj] = base
 
+    rates: dict[tuple[str, int], set] = {}  # layer -> its experts' profiles
+    for (head, layer, _expert), modules in groups.items():
+        rates.setdefault((head, layer), set()).add(tuple(storage[modules[proj]]["bits_per_weight"] for proj in sorted(modules)))
+
     out: dict[str, Graph] = {}
     seen = set()
-    for modules in groups.values():
+    for (head, layer, _expert), modules in groups.items():
+        if mixed is not None and mixed != (len(rates[head, layer]) > 1):
+            continue
         if set(modules) != {"gate_proj", "up_proj", "down_proj"}:
             continue
         specs = {}
@@ -888,12 +910,8 @@ def _spell_expert_twins(name: str, graph: Graph, storage: dict, *, lead: tuple[i
         except ValueError:
             continue  # a different expert width/layout; another structural twin owns it
         seen.add(frozen)
-        # The one rate where the projections share it; gate, up, down where they differ, so two profiles that
-        # spend the same rates on different projections keep a name each.
-        bits = [bits for _inp, bits, _spec in profile]
-        rates = "-".join(f"{b:g}" for b in (bits if len(set(bits)) > 1 else bits[:1]))
-        out[f"{name}@b{rates}"] = candidate
-    if not out:
+        out[f"{name}@b{_rates_label(bits for _inp, bits, _spec in profile)}"] = candidate
+    if not out and mixed is None:
         raise ValueError(f"no coded routed-expert allocation matches serving twin {name!r}")
     return out
 
@@ -905,7 +923,8 @@ def _spell_coded_twins(graphs: dict[str, Graph], storage: dict, *, layer_scopes:
     and partly flattened (``q_proj.weight`` for the checkpoint's ``…self_attn.q_proj``), so a
     module is matched to a checkpoint entry by dotted-suffix within one layer. Each layer then
     offers one candidate allocation; distinct allocations are distinct kernels now that the rate
-    keys, so each is emitted, suffixed with its rates (``pre32@b4`` / ``pre32@b3``). Twins with
+    keys, so each is emitted, suffixed with its rates (``pre32@b4``, or ``pre32@b4-3-3`` in the
+    order the program reads its linears where they differ: :func:`_rates_label`). Twins with
     no coded weight pass through untouched under their original name."""
     by_layer = _layers(storage)
     out: dict[str, Graph] = {}
@@ -1067,14 +1086,14 @@ def _spell_one(
         if any(not _storage_matches_weight(storage[base], graph.nodes[weights[mod]].op) for mod, base in matched.items()):
             continue
         hits = matched
-        profile = tuple(sorted((mod, storage[base]["bits_per_weight"]) for mod, base in hits.items()))
+        profile = tuple((mod, storage[base]["bits_per_weight"]) for mod, base in hits.items())
         if not profile or profile in seen:
             continue
         seen.add(profile)
         g = graph.copy()
         for mod, base in hits.items():
             _spell_trellis_linear(g, weights[mod], **_spell_args(base, storage[base]))
-        out["-".join(f"{b:g}" for b in sorted({b for _, b in profile}))] = g
+        out[_rates_label(bits for _mod, bits in profile)] = g
     return out
 
 
@@ -1100,7 +1119,7 @@ def _match(names: list[str], mod: str) -> str | None:
     def canonical(name: str) -> str:
         return name.replace(".shared_expert.", ".shared_experts.")
 
-    hits = [name for name in names if canonical(name).endswith("." + canonical(mod))]
+    hits = [name for name in names if canonical(name).endswith(canonical(f".{mod}"))]
     return hits[0] if len(hits) == 1 else None
 
 

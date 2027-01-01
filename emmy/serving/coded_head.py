@@ -95,6 +95,13 @@ class Exl3HeadSpec:
         )
 
 
+def exl3_head_shapes(entry: dict) -> dict:
+    """An EXL3 head's tensors as its allocation entry lists them (:func:`~emmy.compiler.loader.exl3.coded_tensor_storage`),
+    at their shapes and without their values, which :meth:`Exl3HeadSpec.from_source` does not read."""
+    dtypes = {"lm_head.trellis": np.int16}
+    return {name: np.broadcast_to(dtypes.get(name, np.float16)(0), t["shape"]) for name, t in entry["stored_tensors"].items()}
+
+
 @dataclass(frozen=True)
 class Nvfp4HeadSpec:
     """An NVFP4 head stores exactly the vocab: two e2m1 codes per byte, an e4m3 scale per 16 and one f32 scale."""

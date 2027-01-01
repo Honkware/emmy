@@ -113,13 +113,18 @@ or against another tensor of its shape, gives a relative error of 1.37 or more.
   `KeyError` on a mixed one; both now get the same refusal.
 - On Qwen4 a layer of one rate runs the slot program that sums its own picks. A rate profile holds only some of the
   picks, so it runs the form that returns their partials, in a shape group of its own.
-- Open: that partials program has no serving twin. The one-row slot twin of this architecture is the summed form alone,
-  so a golden filled from the twins misses the slot kernels of every mixed layer, and a boot picks them unmeasured.
+- That partials program has a serving twin per profile of a mixed layer (`expert-slots-partials@b2-2-3`), and the
+  summed twin is left to the profiles some layer holds throughout. On CPU each expert twin equals the program the runner
+  compiles. Not checked: a record run and a boot that reads its rows.
 
-### 12a. The packed EXL3 head has no serving twin
+### 12a. The packed EXL3 head had no serving twin
 
-- A golden records twins, and the head program is not one, so a golden cannot cover the packed head. A boot under
-  `--strict-evidence` should stop there. Read from the code, not run.
+- A golden records twins, and the head program was not one, so a golden could not cover the packed head, and a boot
+  under `--strict-evidence` should have stopped there. Read from the code, not run.
+- The allocation file lists the head, so it is now the twin `head-sym`, as the NVFP4 head is. On CPU it equals the
+  program the plugin compiles under each codebook and at a half rate. Not checked: a record run and a strict boot.
+- Open: a static-only serving config names no any-width row, so a golden traced for one still holds no row for the head
+  or for the fixed-slot expert program. Nothing in the repository serves EXL3 that way.
 - No log line says the packed head or the stored embedding is in use; the sign is that `decoded the lm_head` is
   absent.
 
@@ -177,6 +182,7 @@ or against another tensor of its shape, gives a relative error of 1.37 or more.
   the name traced on this seam starts at `shared_expert.`, with no dot before it, so nothing matches.
 - With the name matched, in process only, the `post1` twin validates and its shared expert output is within 8.8e-4
   (relative) of the decoded weights on real tensors of layer 3. With one weight reversed it is 1.4 off.
+- Fixed: the traced name is matched with its leading dot, and the `post` twin equals the program serving spells.
 
 ### 17. Trunk twins of different rates still share a name
 
@@ -184,6 +190,8 @@ or against another tensor of its shape, gives a relative error of 1.37 or more.
   so two layers that spend the same rates on different linears are one name, and the later one replaces the earlier.
 - On `turboderp/Qwen3.8-27B-exl3` at `SCP_2.20bpw` the 48 Gated DeltaNet layers have 21 distinct profiles and keep 9
   twins; the attention layers' `post` has 13 and keeps 8. Nothing is reported.
+- Fixed: a trunk twin is named by its one rate, or by each linear's rate in program order. The file above keeps 21
+  of 21 and 13 of 13.
 
 ### 18. A coded vision tower and a coded multi-token-prediction head are not read
 

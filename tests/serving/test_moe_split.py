@@ -1300,14 +1300,13 @@ def test_a_layer_whose_experts_differ_in_rate_serves_each_expert_at_its_own(tmp_
     _assert_both_dispatches_serve(runner, moe, ref, cfg, pairs, monkeypatch)
 
 
-def test_a_mixed_rate_layer_combines_its_own_partials_where_a_uniform_one_sums_its_picks(tmp_path, monkeypatch):
-    """A Qwen4Exp layer of one rate runs the slot program that sums its own picks. A rate profile holds only some of a
-    row's picks, so its program returns their partials, also where another layer holds the profile's rates throughout."""
-    torch = pytest.importorskip("torch")
-    transformers = pytest.importorskip("transformers")
-    pytest.importorskip("transformers.models.qwen4_exp")
+def _mixed_qwen4_exp_runner(tmp_path, monkeypatch):
+    """The host runner over a two-layer Qwen4Exp checkpoint, its first layer at one rate and its second mixed. Returns
+    it with the decoded reference weights and the tiny text config."""
     import json
 
+    import torch
+    import transformers
     from safetensors.torch import save_file
 
     from emmy.compiler.trace.huggingface import load_quantized_split
@@ -1332,6 +1331,17 @@ def test_a_mixed_rate_layer_combines_its_own_partials_where_a_uniform_one_sums_i
     (tmp_path / "config.json").write_text(json.dumps(cfg.to_dict() | {"quantization_config": {"quant_method": "exl3"}}, default=str))
 
     runner = _host_runner(monkeypatch, *load_quantized_split(tmp_path, torch.float16, hosted_by_engine=True))
+    return runner, ref, text
+
+
+def test_a_mixed_rate_layer_combines_its_own_partials_where_a_uniform_one_sums_its_picks(tmp_path, monkeypatch):
+    """A Qwen4Exp layer of one rate runs the slot program that sums its own picks. A rate profile holds only some of a
+    row's picks, so its program returns their partials, also where another layer holds the profile's rates throughout."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers.models.qwen4_exp")
+
+    runner, ref, text = _mixed_qwen4_exp_runner(tmp_path, monkeypatch)
+    h = text["hidden_size"]
     uniform, mixed = runner._moe
     assert "profiles" not in uniform and [p["experts"] for p in mixed["profiles"]] == [[0, 2], [1], [3]]
 
@@ -1355,6 +1365,49 @@ def test_a_mixed_rate_layer_combines_its_own_partials_where_a_uniform_one_sums_i
         expected = torch.stack([s + sum(w * expert(layer, e, x) for w, e in zip(row, picks, strict=True)) for row, picks, x, s in rows])
         routed = runner._moe_combine_slots(moe, xn, shared=shared)
         torch.testing.assert_close(routed.float(), expected, rtol=1e-2, atol=1e-2 * float(expected.abs().max()))
+
+
+@pytest.mark.parametrize("qwen4_exp", [False, True])
+def test_the_expert_twins_are_the_programs_a_mixed_rate_layer_compiles(tmp_path, monkeypatch, qwen4_exp):
+    """A golden's rows reach serving only where a twin is the program serving compiles, so the twins captured from the
+    config and the allocation file alone are the runner's own expert programs, one set per rate profile. On a Qwen4Exp
+    checkpoint a profile of the mixed layer has the slot twin that returns partials, and only the layer of one rate has
+    the one that sums its picks."""
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers.models.qwen4_exp")
+    import json
+
+    from safetensors.torch import load_file
+
+    from emmy.compiler.pipeline.search.golden.format import program_text
+    from emmy.serving.twins import capture_twin_graphs
+
+    runner = (_mixed_qwen4_exp_runner if qwen4_exp else _mixed_rate_runner)(tmp_path, monkeypatch)[0]
+    storage = {}
+    for key, tensor in load_file(str(tmp_path / "model.safetensors")).items():
+        base, leaf = key.rsplit(".", 1)
+        if leaf in ("trellis", "suh", "svh", "mul1"):
+            entry = storage.setdefault(base, {"quant_format": "exl3", "stored_tensors": {}})
+            entry["stored_tensors"][key] = {"shape": list(tensor.shape)}
+            if leaf == "trellis":
+                rate = tensor.shape[-1] / 16
+                entry["bits_per_weight"] = int(rate) if rate.is_integer() else rate
+    (tmp_path / "quantization_config.json").write_text(json.dumps({"tensor_storage": storage}))
+
+    graphs = capture_twin_graphs(str(tmp_path), decode_bucket=1, prefill_bucket=0)
+    profiles = {"2-2-2.5", "2.5-2.5-2", "3-3-2.5"}
+    slots = {name for name in graphs if name.startswith("expert-slots")}
+    if qwen4_exp:
+        assert slots == {"expert-slots@b2-2-2.5"} | {f"expert-slots-partials@b{rates}" for rates in profiles}
+    else:
+        assert slots == {f"expert-slots-sparse-homogeneous@b{rates}" for rates in profiles}
+
+    def programs(*families):
+        return {program_text(graph) for name, graph in graphs.items() if name.startswith(families)}
+
+    tiers = runner._expert_tiers
+    assert programs("expert1", "expert256") == {program_text(tier[width].graph) for tier in tiers for width in ("one", "m256")}
+    assert programs("expert-slots") == {program_text(tier["slots"]["plan"]) for tier in tiers}
 
 
 def test_a_slots_plan_asks_for_the_memory_of_the_stack_it_reads():

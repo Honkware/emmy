@@ -183,7 +183,8 @@ contract lives in [native/ARCHITECTURE.md](native/ARCHITECTURE.md); vLLM remains
   serving never runs and nothing in the file to say so.
   Coded routed experts are spelled weight-free so the golden records the program serving deploys, not the f16 GEMM the
   trace promised: EXL3 from the allocation sidecar (`...@b4`, one twin per rate profile; a half rate as written,
-  `b2.5`; gate, up and down in that order where an expert's rates differ, `b2-2-3`),
+  `b2.5`; gate, up and down in that order where an expert's rates differ, `b2-2-3`, and a trunk twin's linears in the
+  order the program reads them, so two profiles never share a name for spending the same rates on other linears),
   fp8 from the config's `quantization_config` alone (`loader.quant.fp8_weight_profile`: format token,
   `weight_block_size`, skip patterns;
   `…@f8e4m3` carries `w_gate_up` / `w_down` as bits + block scales tiled over the traced weight shapes), with the
@@ -214,7 +215,10 @@ contract lives in [native/ARCHITECTURE.md](native/ARCHITECTURE.md); vLLM remains
   sublayer consumes, and `post` injects that sublayer's output, runs the MLP-site gated residual and places the gated
   shared expert on the streams, returning the same three tensors. The n-gram PLE on layer 2 adds to the carrier ahead
   of `pre`, outside the twins, so every layer folds into the one profile. An EXL3 checkpoint of it that stores the
-  gated residuals and the shared expert dense keeps `pre` and `post` as traced, and its expert twins are coded. Qwen4
+  gated residuals and the shared expert dense keeps `pre` and `post` as traced, and its expert twins are coded; one that
+  codes the shared expert too has a coded `post` (`post-sym@b6`). Where a layer's experts differ in rate, each of its
+  rate profiles has the slot twin that returns partials (`expert-slots-partials@b2-2-3`); the slot twin that sums its
+  picks (`expert-slots@b2`) is captured for the profiles some layer holds throughout, as serving compiles them. Qwen4
   publishes the same architecture as `qwen4_moe`, and every config read takes that name as `qwen4_exp`
   (`read_release_names`, under `__init__.py` above).
   For EXL3 checkpoints the loader-only allocation inventory supplies exact sibling shapes and
@@ -690,11 +694,12 @@ contract lives in [native/ARCHITECTURE.md](native/ARCHITECTURE.md); vLLM remains
   selects evidence; serving inserts no eviction.
   So the evidence path is the **twins**. `emmy trace CHECKPOINT --serving-twins --serving-config PATH` captures
   every distinct structural target once as symbolic Loop IR and attaches the exact config-derived realization
-  matrix; a checkpoint whose output head serving keeps coded adds the head program (`head-sym`), and a config that pages
-  an untied embedding table (`SERVE_EMBED_GPU` below its page count) adds the gather (`embed-sym`). `emmy run --golden
-  PATH --bench --record` (or `--record-greedy`) measures and records each binding and precision regime. Capture a
-  **global** (`full_attention`) layer alongside the sliding one for any model whose layers are not homogeneous — gemma-4's
-  global layers carry a larger `head_dim`, so their projections are different shapes with different optimal configs.
+  matrix; a checkpoint whose output head serving keeps coded, EXL3 or NVFP4, adds the head program (`head-sym`), and a
+  config that pages an untied embedding table (`SERVE_EMBED_GPU` below its page count) adds the gather (`embed-sym`).
+  `emmy run --golden PATH --bench --record` (or `--record-greedy`) measures and records each binding and precision
+  regime. Capture a **global** (`full_attention`) layer alongside the sliding one for any model whose layers are not
+  homogeneous: gemma-4's global layers carry a larger `head_dim`, so their projections are different shapes with
+  different optimal configs.
   Re-capture whenever a tracer/recognizer change alters the graphs. The release audit re-traces the exact widths
   weight-free, checks every realization, reports MATCH / DRIFT / GAP per twin and precision lane, and ratchets the
 

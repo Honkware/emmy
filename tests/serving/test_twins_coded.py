@@ -79,8 +79,8 @@ def test_coded_twin_spells_the_deployed_contraction():
         "model.layers.0.mlp.gate_proj": _entry("model.layers.0.mlp.gate_proj", 10944, 4096, 2),
     }
     twins = _spell_coded_twins({"pre1": _twin({"q_proj": (12288, 4096), "mlp.gate_proj": (10944, 4096)})}, storage)
-    assert list(twins) == ["pre1@b2-4"]
-    assert _decodes(twins["pre1@b2-4"]) == {
+    assert list(twins) == ["pre1@b4-2"]
+    assert _decodes(twins["pre1@b4-2"]) == {
         "model.layers.0.self_attn.q_proj.trellis": 4,
         "model.layers.0.mlp.gate_proj.trellis": 2,
     }
@@ -97,6 +97,20 @@ def test_one_twin_per_rate_profile():
     assert sorted(twins) == ["pre1@b3", "pre1@b4"]  # layer 1 repeats layer 0's profile and is dropped
     assert _decodes(twins["pre1@b4"]) == {"model.layers.0.self_attn.q_proj.trellis": 4}
     assert _decodes(twins["pre1@b3"]) == {"model.layers.2.self_attn.q_proj.trellis": 3}
+
+
+def test_trunk_profiles_with_the_same_rates_on_other_linears_keep_twins_of_their_own():
+    """Two layers that spend the same rates on different linears are two programs, and each keeps a name: the rates in
+    the order the program reads its linears where they differ, the one rate where they do not."""
+    storage = {}
+    for layer, rates in enumerate(((4, 3, 3), (3, 3, 4), (3, 3, 3), (4, 3, 3))):
+        for proj, bits in zip(("q_proj", "k_proj", "v_proj"), rates, strict=True):
+            base = f"model.layers.{layer}.self_attn.{proj}"
+            storage[base] = _entry(base, 256, 256, bits)
+    twins = _spell_coded_twins({"pre1": _twin(dict.fromkeys(("q_proj", "k_proj", "v_proj"), (256, 256)))}, storage)
+    assert sorted(twins) == ["pre1@b3", "pre1@b3-3-4", "pre1@b4-3-3"]
+    layer = "model.layers.1.self_attn"
+    assert _decodes(twins["pre1@b3-3-4"]) == {f"{layer}.q_proj.trellis": 3, f"{layer}.k_proj.trellis": 3, f"{layer}.v_proj.trellis": 4}
 
 
 def test_uncoded_twin_passes_through_untouched():
@@ -579,6 +593,80 @@ def test_qwen4_exp_exl3_expert_twins_beside_a_dense_seam(tmp_path, released):
         want = want + score * (decoded["down"][e] @ (gate / (1 + np.exp(-gate)) * (decoded["up"][e] @ x)))
     result, _ = NumpyBackend().run(slots, input_data=feed)
     np.testing.assert_allclose(result.outputs[slots.outputs[0]], want, atol=5e-3)
+
+
+def test_qwen4_exp_post_twin_carries_a_coded_shared_expert(tmp_path):
+    """An EXL3 Qwen4Exp may code its shared expert too. Its module sits at the top of the traced ``post`` half, and the
+    twin is still the program serving spells from the checkpoint."""
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    pytest.importorskip("transformers.models.qwen4_exp")
+    from safetensors.torch import save_file
+
+    from emmy.compiler.trace.huggingface import build_moe_split_wrapper
+    from emmy.serving.gen_runner import _traced_split
+    from emmy.serving.twins import capture_twin_graphs
+    from tests.serving.helpers import QWEN4_EXP_TINY
+    from tests.support.checkpoints import exl3_linear_tensors
+
+    vision = dict(depth=1, hidden_size=16, intermediate_size=32, num_heads=2, out_hidden_size=32)
+    config = transformers.Qwen4ExpConfig(text_config=QWEN4_EXP_TINY, vision_config=vision, quantization_config={"quant_method": "exl3"})
+    config.save_pretrained(tmp_path)
+    h, inter = 32, 16
+    shapes = {"gate": (inter, h), "up": (inter, h), "down": (h, inter)}
+    storage, tensors = {}, {}
+    for layer in range(4):
+        for proj, (n, k) in shapes.items():
+            base = f"model.language_model.layers.{layer}.mlp.shared_expert.{proj}_proj"
+            storage[base] = _entry(base, n, k, 6)
+            tensors |= exl3_linear_tensors(base, n, k, K=6)[0]
+            for expert in range(4):
+                base = f"model.language_model.layers.{layer}.mlp.experts.{expert}.{proj}_proj"
+                storage[base] = _entry(base, n, k, 2)
+    (tmp_path / "quantization_config.json").write_text(json.dumps({"tensor_storage": storage}))
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+
+    graphs = capture_twin_graphs(str(tmp_path), decode_bucket=4, prefill_bucket=0)
+    assert {name for name in graphs if name.startswith(("pre", "post"))} == {"pre4", "pre-sym", "post4@b6", "post-sym@b6"}
+
+    with torch.device("meta"):
+        trunk = transformers.AutoModel.from_config(config.text_config, dtype=torch.float16).eval()
+    _pre, post, _expert = build_moe_split_wrapper(trunk.layers[0], split_gate_up=True)
+    post.to_empty(device="cpu").to(torch.float16)
+    ckpt = (str(tmp_path), {id(t): f"model.language_model.{path}" for path, t in trunk.named_parameters(remove_duplicate=False)})
+    examples = [torch.zeros(4, h, dtype=torch.float16), torch.zeros(4, 2 * h, dtype=torch.float16)]
+    served = _traced_split(post, examples, None, ckpt)
+    assert len(_decodes(served)) == 3
+    assert _decodes(graphs["post4@b6"]) == _decodes(served) and _structure(graphs["post4@b6"]) == _structure(served)
+
+
+@pytest.mark.parametrize(("marker", "rate"), [(0, 6), (1, 4), (2, 2.5)])
+def test_a_coded_exl3_head_is_the_head_program_serving_compiles(tmp_path, marker, rate):
+    """The head a checkpoint stores coded is a twin, read from the allocation file alone: the program the plugin spells
+    from the head's stored tensors, under each codebook and at a half rate, also where the config ties the head. On
+    several ranks the plugin decodes the head, so there is none."""
+    pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+
+    from emmy.compiler.pipeline.search.golden.format import program_text
+    from emmy.serving.coded_head import Exl3HeadSpec, head_graph
+    from emmy.serving.twins import capture_twin_graphs
+    from tests.support.checkpoints import exl3_linear_tensors
+
+    transformers.Qwen3Config(
+        vocab_size=250, hidden_size=128, intermediate_size=128, num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1,
+        head_dim=64, tie_word_embeddings=True, quantization_config={"quant_method": "exl3"},
+    ).save_pretrained(tmp_path)  # fmt: skip
+    head = {name: tensor.numpy() for name, tensor in exl3_linear_tensors("lm_head", 250, 128, K=rate, cb=marker)[0].items()}
+    entry = {"quant_format": "exl3", "bits_per_weight": rate, "stored_tensors": {n: {"shape": list(a.shape)} for n, a in head.items()}}
+    proj = "model.layers.0.self_attn.q_proj"
+    storage = {"lm_head": entry, proj: _entry(proj, 128, 128, 4)}
+    (tmp_path / "quantization_config.json").write_text(json.dumps({"tensor_storage": storage}))
+
+    graphs = capture_twin_graphs(str(tmp_path), decode_bucket=1, prefill_bucket=0)
+    served = Exl3HeadSpec.from_source(head, hidden_size=128, vocab_size=250, tensor_parallel_size=1)
+    assert program_text(graphs["head-sym"]) == program_text(head_graph(served))
+    assert "head-sym" not in capture_twin_graphs(str(tmp_path), decode_bucket=1, prefill_bucket=0, expert_slices=2)
 
 
 def test_qwen4_exp_query_key_twin_takes_a_ranks_heads(tmp_path, monkeypatch):
