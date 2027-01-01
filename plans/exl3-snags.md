@@ -6,6 +6,20 @@ It is a working note: drop it, or turn the open entries into issues, before this
 Machine for every number below unless said otherwise: 4 cores, 15 GB, no GPU. Model: `turboderp/Qwen3-0.6B-exl3`,
 the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
 
+Every check on real EXL3 tensors rests on a quant turboderp publishes, read by range on CPU, against the unquantized
+weights of the Qwen base model of the same name:
+
+| What | File | Measured |
+| --- | --- | --- |
+| No codebook marker | `turboderp/Qwen3-0.6B-exl3` at `4.0bpw` | 3 linears, 4 bits, relative error 0.073 to 0.082 |
+| `mcg` codebook | `turboderp/Qwen3.5-35B-A3B-exl3` at `2.54bpw` | 4 linears, 4 bits, 0.072 to 0.075 |
+| Half rates | `turboderp/Qwen3.8-27B-exl3` at `SCP_2.20bpw` | 1.5 bits 0.435 to 0.440; 2.5 bits 0.212 to 0.230 |
+| Qwen4 experts, mixers, tables | `turboderp/Qwen4-35B-A3B-exl3` at `2.65bpw_h4_ng8` | entries 9 to 15 |
+| Experts at 3.5 bits | the same, at `3.65bpw_h5_ng8` | 3 experts, 0.098 to 0.103 |
+
+Every linear of the first three rows packs back to its stored words exactly. Reading one with its input signs reversed,
+or against another tensor of its shape, gives a relative error of 1.37 or more.
+
 ## Open
 
 ### 1. A first compile of an EXL3 layer takes hours with no measured evidence
@@ -54,9 +68,10 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
 - The limit is removed on this branch. The spelling is the trunk's, the three codebooks have the same value range
   (largest value 3.97, 3.95 and 3.45), and at real head size all three lower to one Tile kernel that is offered the
   same tensor-core tiles.
-- On CPU the spelled logits match the decoded head for all three. The compiled kernels for the plain and `mcg`
-  codebooks are new and unmeasured: run the card test in `tests/serving/generation/test_coded_head.py` before this
-  ships.
+- On CPU the spelled logits match the decoded head for all three, on synthetic tensors. From the headers, the real heads
+  of `turboderp/Qwen3.5-35B-A3B-exl3` (`mcg`, 6 bits) and `turboderp/Qwen3.8-27B-exl3` (`mul1`, 3 bits) give a head
+  program that validates; no real head was decoded. The compiled kernels for the plain and `mcg` codebooks are new and
+  unmeasured: run the card test in `tests/serving/generation/test_coded_head.py` before this ships.
 
 ### 6. Programs with a symbolic row count cannot run on the NumPy backend
 
@@ -65,28 +80,31 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
 - The symbolic serving twins fail the same way in `IndexMapOp.forward`.
 - Checks here spell the program at a static row count instead.
 
-### 9. Expert rates that differ inside one layer are served, but have not run on a card
+### 9. Expert rates that differ inside one layer are served, but checked on synthetic tensors alone
 
 - Serving stacked all the experts of a layer into one tensor per weight, so every expert of a layer had to share one
-  trellis width. `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-v2-2.50bpw` spends rates per expert, and 36 of its 40 layers failed
-  to stack.
-- Now a layer has one stack per (gate, up, down) rate profile, and each profile runs its own programs. No weight is
-  re-encoded or padded; padding every expert to its layer's widest rate would take 1.47 times the code bytes.
-- On that model's shapes: 19 distinct profiles (18 beside the uniform 2-2-2 of layer 0), 240 stacks over the 40 layers,
-  up to 12 in one layer. Every layer has at least 210 of its 256 experts in one profile.
-- Checked on CPU: a synthetic mixed layer, and experts 0, 143 and 1 of layer 3 with their real tensors, match the
-  decoded weights through both dispatches (relative error 9e-4). The programs of a layer of one rate are unchanged.
+  trellis width. Now a layer has one stack per (gate, up, down) rate profile, and each profile runs its own programs.
+  No weight is re-encoded or padded. The programs of a layer of one rate are unchanged.
+- This check rests on synthetic tensors. Upstream exllamav3 can load such a file, since a linear takes its rate from its
+  own shape, but no upstream allocator writes one: both put the routed experts of a layer in one group with one rate.
+  Only a recipe written by hand, tensor by tensor, could.
+- No turboderp quant has it, by the headers of 14 of its expert files. All 40 layers of
+  `turboderp/Qwen4-35B-A3B-exl3` hold 256 experts at one rate, 2.5 bits at `2.65bpw_h4_ng8` and 3.5 bits at
+  `3.65bpw_h5_ng8`. The closest is `turboderp/Qwen3-30B-A3B-exl3` at `2.25bpw`: in 32 of its 48 layers every expert
+  has gate and up at 2 bits and down at 3, which is one profile.
+- Checked on CPU: a synthetic mixed layer matches the decoded weights through both dispatches, and so does a synthetic
+  model with a layer of each kind through the fixed slots.
+- Layers of one rate were checked with real tensors, experts 0, 143 and 1 of layer 3: the routed program, the slot
+  program and the slot program that sums its picks are within 9.2e-4 (relative) of the decoded experts at 2.5 bits and
+  8.3e-4 at 3.5 bits. Another expert's weights give 1.28 or more.
 - Not checked: anything on a card, the lending of a short stack to a slot program and the whole-step capture among it.
-- Decode cost is open: the fixed-slot tier runs one program per profile of the layer, 6 on average here, each on all
-  the picks. The routed path runs only the experts a row picked, but cannot be captured. Measure both on a card.
-- A first boot compiles a program set per profile, 19 here (entry 1).
+- Decode cost is open: the fixed-slot tier runs one program per profile of the layer, each on all the picks. The routed
+  path runs only the experts a row picked, but cannot be captured. A first boot compiles a program set per profile.
 - Paging the experts of such a layer is refused.
-- On this architecture a layer of one rate runs the slot program that sums its own picks. A rate profile holds only
-  some of the picks, so it runs the form that returns their partials, in a shape group of its own. Checked on CPU: a
-  synthetic model with a layer of each kind matches the decoded weights through the fixed slots.
+- On Qwen4 a layer of one rate runs the slot program that sums its own picks. A rate profile holds only some of the
+  picks, so it runs the form that returns their partials, in a shape group of its own.
 - Open: that partials program has no serving twin. The one-row slot twin of this architecture is the summed form alone,
   so a golden filled from the twins misses the slot kernels of every mixed layer, and a boot picks them unmeasured.
-- What else stands before this model can be served: entry 15.
 
 ### 12a. The packed EXL3 head has no serving twin
 
@@ -107,20 +125,26 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
 
 ### 15. What the 1Cat fork runs of a hyper-connection model was stored in codes it cannot read
 
-- In serving, the fork's modules run this architecture's attention, Gated DeltaNet and n-gram layer. The model in
-  entry 9 stores 140 of their projections and the n-gram table as EXL3 codes. The load stopped at the first one:
-  `attention checkpoint key ... maps to 'qkv_proj.trellis', which is not a parameter of the fork's attention
-  sublayer`.
+- In serving, the fork's modules run this architecture's attention, Gated DeltaNet and n-gram layer.
+  `turboderp/Qwen4-35B-A3B-exl3` stores 140 of their projections and the n-gram table as EXL3 codes. The load stopped
+  at the first one: `attention checkpoint key ... maps to 'qkv_proj.trellis', which is not a parameter of the fork's
+  attention sublayer`.
 - Two more gaps sat beside it. The token embedding is coded too, in a row format of its own that nothing in Emmy read:
   it stayed without values and the runner failed on it. And the n-gram table sits in `ngram_embedding.safetensors`,
   which the checkpoint's index does not list, so vLLM never streams it.
 - Now the projections and the token embedding are decoded to values at load. The n-gram table stays in its codes in
   pinned host memory, and a lookup decodes the rows it reads on the device, in place of the fork's own table.
-- Checked on CPU against the unquantized model's own tensors: eight mixer projections (5 bits, relative error 0.037 to
-  0.049), 900 embedding rows and 2000 n-gram rows (8 bits, 0.0043 to 0.0050). The n-gram rows equal exllamav3's own
-  codec bit for bit, the embedding rows to one fp16 rounding. Every mixer name in the file's index lands on a
-  parameter name of the fork's modules. The coded table's lookup equals the decoded rows bit for bit on 4000 real rows,
-  250 under each hash head, and inside the fork's own n-gram module, run on CPU.
+- Checked on CPU against `Qwen/Qwen4-35B-A3B`, at `2.65bpw_h4_ng8`: eight mixer projections (6 bits, relative error
+  0.019 to 0.021), 900 embedding rows (6 bits, 0.017) and 2000 n-gram rows (8 bits, 0.0043 to 0.0050). Against rows or
+  outputs shifted by one the cosine falls from 0.999 to 0.23 or less.
+- The n-gram rows equal exllamav3's own codec bit for bit, the embedding rows to one fp16 rounding.
+- Every mixer name in the file's index lands on a parameter name of the fork's modules: 140 decoded linears, 280 of 280
+  parameters. Without one of the linears the load stops.
+- The coded table's lookup equals the decoded rows bit for bit on 4000 real rows, 250 under each hash head, on one rank
+  and on two. They were read by range and written to a small file with the real biases. With its shards swapped or its
+  biases reversed it does not. Inside the fork's own n-gram module the lookup was run on synthetic codes.
+- The file keeps the table's hash constants under the table's name and leaves out the copies the unquantized model
+  stores beside it, so the fork uses the ones it computes. They equal the file's.
 - Not checked: a boot, and the lookup on a card (its time, its replay from a captured graph, tensor parallelism). It
   needs the fork's compiled build, a card and the full weights.
 - The table takes 19.4 GiB of host memory across the ranks, where values took 38 GiB on the device. The
@@ -128,10 +152,38 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
 - The release name no longer stops the config (entry 11). Checked on CPU with the model's real `config.json`: stock
   vLLM 0.23 builds its model config, also with the fork's own `qwen4_exp` config class put in its registry. Not checked:
   the fork's compiled build.
-- Open: the multi-token-prediction head. It is coded too (attention and shared expert at 4 bits, 256 experts at 2) and
-  is not in the allocation file, so it has no twins. Emmy serves only the Qwen3.5 heads; this one runs as the fork's
-  own draft model, whose loader reads no EXL3. Serving without speculative decoding does not read it.
+- Open: the multi-token-prediction head. It is coded too (attention and shared expert at 6 bits, its two input
+  projections at 4, 256 experts at 2) and is not in the allocation file, so it has no twins. Emmy serves only the
+  Qwen3.5 heads; this one runs as the fork's own draft model, whose loader reads no EXL3. Serving without speculative
+  decoding does not read it.
 - `emmy compile` of the whole model still refuses a coded embedding.
+
+### 16. The twins leave the coded shared expert of Qwen4 dense
+
+- `turboderp/Qwen4-35B-A3B-exl3` codes the shared expert of every layer at 6 bits. Serving spells it in the `post`
+  program (3 linears, 100 graph nodes to 570). The twins `post1`, `post4` and `post-sym` keep their dense form and no
+  error is raised, so a golden filled from them misses the `post` kernels serving runs.
+- The cause is the match of a traced name to the allocation file. It reads `.shared_expert.` as `.shared_experts.`, but
+  the name traced on this seam starts at `shared_expert.`, with no dot before it, so nothing matches.
+- With the name matched, in process only, the `post1` twin validates and its shared expert output is within 8.8e-4
+  (relative) of the decoded weights on real tensors of layer 3. With one weight reversed it is 1.4 off.
+
+### 17. Trunk twins of different rates still share a name
+
+- Entry 13 gave each expert profile a name of its own. The trunk twins still take theirs from the sorted set of rates,
+  so two layers that spend the same rates on different linears are one name, and the later one replaces the earlier.
+- On `turboderp/Qwen3.8-27B-exl3` at `SCP_2.20bpw` the 48 Gated DeltaNet layers have 21 distinct profiles and keep 9
+  twins; the attention layers' `post` has 13 and keeps 8. Nothing is reported.
+
+### 18. A coded vision tower and a coded multi-token-prediction head are not read
+
+- `turboderp/Qwen3.8-27B-exl3` codes 164 linears of its vision tower at 6 bits. Loading the tower's programs stops with
+  `the checkpoint stores no model.visual.blocks.0.attn.proj.weight (of 83 vision tower tensors)`, so images are not
+  served. The Qwen4 file codes its tower the same way.
+- Its multi-token-prediction head is coded at 2 bits. Its first projection is read as a plain weight, so serving with
+  that head stops with `KeyError: 'mtp.fc.weight'`.
+- Both are missing from the allocation file. Both errors come from Emmy's own reads run over the file's headers, not
+  from a boot. Text serving without speculative decoding reads neither.
 
 ## Fixed on this branch
 
@@ -140,6 +192,8 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
 - The in-graph decode took `K = words // 16`, so a tile of 40 words (2.5 bits) decoded as 2 bits with no error.
 - The output head and the stacked expert inputs refused any width that is not a multiple of 16 words.
 - All three now read the rate one way and refuse a width that encodes none.
+- On `turboderp/Qwen3.8-27B-exl3` at `SCP_2.20bpw`, two linears at 1.5 bits are within 0.435 and 0.440 (relative) of the
+  unquantized weights, and five at 2.5 bits within 0.212 to 0.230.
 
 ### 8. Under a config that ties head and embedding, serving swapped the stored embedding for the decoded head
 
@@ -156,16 +210,18 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
   stored dense, and the EXL3 form of the expert module had no `slots_sum`.
 - The seam's `pre` and `post` do not depend on how the experts are stored, so the EXL3 form now takes them, and it has
   `slots_sum`. DeepSeek V4 is still refused: its experts clamp, and the EXL3 form has no clamp.
-- On the config and allocation file of the model in entry 9, 97 twins are built and validate. On CPU the summed slot
-  twin over eight real experts of layer 0 is within 8.4e-4 (relative) of the decoded experts.
-- Not checked: the compiled kernels, a card, and a file that codes the shared expert.
+- On the config and allocation file of `turboderp/Qwen4-35B-A3B-exl3` at `2.65bpw_h4_ng8`, 12 twins are built and
+  validate. On CPU the summed slot program over real experts of layer 3 is within 9.2e-4 (relative) of the decoded ones.
+- Not checked: the compiled kernels and a card. That file codes the shared expert, which the twins miss: entry 16.
 
 ### 11. A checkpoint named an architecture Transformers does not know
 
-- The model in entry 9 declares `model_type: qwen4_moe`; Transformers 5.19, the pinned version, knows `qwen4_exp`.
+- `turboderp/Qwen4-35B-A3B-exl3` declares `model_type: qwen4_moe`; Transformers 5.19, the pinned version, knows
+  `qwen4_exp`.
 - They are the same architecture. Transformers' own `qwen4_moe` classes subclass the `qwen4_exp` ones and change only
-  config defaults, and exllamav3 1.7.6 says the same. By the file's headers, all 1226 trunk tensors stored dense or as
-  a coded linear match the `qwen4_exp` module tree in name and shape.
+  config defaults, and exllamav3 1.7.6 says the same. By the file's headers, all 890 trunk tensors outside the
+  experts and the two embedding tables (261 coded linears, 629 dense) match the `qwen4_exp` module tree in name and
+  shape.
 - The config is now read as `qwen4_exp`, with the `qwen4_moe` defaults for what the file leaves out.
 - `emmy serve` and vLLM itself failed on the name too: the command left out the overrides an EXL3 model needs, and
   vLLM stopped at the config. The name is now changed in one place, where Transformers reads `config.json`, which Emmy
@@ -177,9 +233,13 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
 ### 13. Two expert profiles could share one twin name
 
 - A twin was named by the sorted set of its rates, so gate and up at 2.5 with down at 3 and gate and up at 3 with
-  down at 2.5 were both `b2.5-3`, and the later one silently replaced the earlier. The model in entry 9 lost 5 of
-  its 18 profiles that way.
-- A twin is now named by its one rate, or by the rates in gate, up, down order where they differ.
+  down at 2.5 were both `b2.5-3`, and the later one silently replaced the earlier.
+- The check rests on synthetic profiles, as in entry 9: upstream exllamav3 can load a file whose experts differ inside a
+  layer, but no upstream allocator writes one and no turboderp quant has it.
+- A profile of two rates on a real file is named as meant: `turboderp/Qwen3-30B-A3B-exl3` at `2.25bpw` gives the expert
+  twins `b2` and `b2-2-3`.
+- A twin is now named by its one rate, or by the rates in gate, up, down order where they differ. The trunk
+  twins are not: entry 17.
 
 ### 14. The compile's loader tied a head and an embedding the file stores apart
 
