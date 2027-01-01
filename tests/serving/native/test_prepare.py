@@ -8,6 +8,7 @@ import pytest
 from emmy.serving.native.prepare import load_model, validate_model
 from tests.compiler.helpers import requires_cuda
 from tests.serving.helpers import add_mtp_head, fp8_block_checkpoint, qwen3_5_model, qwen3_5_moe_model, qwen3_model
+from tests.support.checkpoints import exl3_linear_tensors
 
 
 def test_configuration_rejections():
@@ -153,6 +154,35 @@ def test_fp8_moe_checkpoint_streams_its_routed_experts(tmp_path):
             codes, scales = inputs[name].numpy(), inputs[f"{name}_scale"].numpy()
             values = np.stack([dequantize(decode_f8(c, "f8e4m3"), s) for c, s in zip(codes, scales, strict=True)])
             np.testing.assert_array_equal(values.astype(np.float16), expected.detach().numpy())
+
+
+@pytest.mark.parametrize("rates", [(2,) * 8, (2, 2.5) * 4], ids=["one-rate", "mixed-rates"])
+def test_exl3_routed_experts_are_refused_by_name(tmp_path, rates):
+    """Native runs 16-bit or FP8 routed experts. An EXL3 layer is refused as such, whether its experts share one rate
+    or differ in rate."""
+    import json
+
+    import torch
+    from safetensors.torch import save_file
+
+    from emmy.serving.native.prepare import trace_programs
+
+    model = qwen3_5_moe_model().half()
+    model.config.save_pretrained(tmp_path)
+    document = json.loads((tmp_path / "config.json").read_text())
+    (tmp_path / "config.json").write_text(json.dumps(document | {"dtype": "float16", "quantization_config": {"quant_method": "exl3"}}))
+    tensors = {n: t.clone() for n, t in model.state_dict().items() if ".experts." not in n}
+    for index, layer in enumerate(model.model.layers):
+        h, inter = layer.mlp.experts.down_proj.shape[1:]
+        for e, rate in enumerate(rates):
+            for proj, shape in (("gate", (inter, h)), ("up", (inter, h)), ("down", (h, inter))):
+                tensors |= exl3_linear_tensors(f"model.layers.{index}.mlp.experts.{e}.{proj}_proj", *shape, K=rate, cb=2)[0]
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+
+    twin, ckpt = load_model(str(tmp_path))
+    assert twin.dtype == torch.float16
+    with pytest.raises(ValueError, match="16-bit or FP8 routed experts, not exl3"):
+        trace_programs(twin, prefill_size=1, ckpt=ckpt)
 
 
 def test_router_picks_and_scores_as_transformers_does():

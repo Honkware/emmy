@@ -341,24 +341,27 @@ def gen_budgets_override(*, experts: int | None, embed: int | None):
                 os.environ[name] = value
 
 
-def paged_split(budget: int | None, pages: int, listed: int) -> tuple[int, int] | None:
+def paged_split(budget: int | None, pages: int, listed: int, pools: int = 1) -> tuple[int, int] | None:
     """How a paged buffer of ``pages`` pages holds the ``budget`` pages a device budget gives it, as ``(slots,
     resident)``, or ``None`` when the budget holds every page and nothing is paged. The first ``resident`` pages stay
     on the device for good, with no host copy; the rest live in pinned host memory and move through ``slots`` device
     slots. The slots are as many as one launch of the decode step lists at most (``listed``), so no decode launch
     reads a page in place over the link; a wider launch reads the misses past them in place. The rest of the budget
-    is resident, so the host holds only the pages off the device and the budget still counts the pages on it."""
+    is resident, so the host holds only the pages off the device and the budget still counts the pages on it. Pages
+    of several shapes take a pool of slots per shape, ``pools`` in all, each as large, since one launch may list only
+    pages of one shape; where the pools alone pass the budget, no page is resident and the device holds the pools."""
     if budget is None or budget >= pages:
         return None
     slots = min(budget, listed)
-    return slots, budget - slots
+    return slots, max(0, budget - pools * slots)
 
 
-def gen_expert_slots(experts: int, picks: int) -> tuple[int, int] | None:
+def gen_expert_slots(experts: int, picks: int, stacks: int = 1) -> tuple[int, int] | None:
     """The ``(slots, resident)`` split (:func:`paged_split`) a MoE layer of ``experts`` routed experts takes under
     :func:`gen_experts_gpu`, or ``None`` when the device holds every one. ``picks`` is the most one decode launch lists:
-    one token's, or a verify step's rows' together."""
-    return paged_split(gen_experts_gpu(), experts, picks)
+    one token's, or a verify step's rows' together. ``stacks`` is how many expert stacks hold the layer's experts, one per
+    rate profile where they differ in rate: each takes the slots, and the resident experts are the layer's first ones."""
+    return paged_split(gen_experts_gpu(), experts, picks, stacks)
 
 
 def gen_expert_stage(experts: int, picks: int, layers: int) -> int | None:

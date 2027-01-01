@@ -306,7 +306,7 @@ def _pinned(tensor, nbytes=0):
     from emmy.compiler.backend.cuda.program import device_view  # noqa: PLC0415
 
     size = tensor.numel() * tensor.element_size()
-    nbytes = max(nbytes, size)
+    nbytes = max(nbytes, size, 1)  # a rate profile whose every expert is resident has no page off the device
     raw = torch.frombuffer(mmap.mmap(-1, nbytes), dtype=torch.uint8)
     cudart = torch.cuda.cudart()
     torch.cuda.check_error(cudart.cudaHostRegister(raw.data_ptr(), nbytes, _HOST_REGISTER_PORTABLE_MAPPED))
@@ -2008,10 +2008,6 @@ class EmmyGenRunner:
             router_float32 = getattr(text_config, "model_type", None) == "deepseek_v4"
             stacks = profiles or [(None, einputs)]
             num_experts = sum(next(iter(inputs.values())).shape[0] for _, inputs in stacks)
-            if profiles and emmy_config.gen_expert_slots(num_experts, moe_top_k) is not None:
-                raise NotImplementedError(
-                    f"layer {i}: experts whose rates differ inside one layer cannot be paged; unset EMMY_GEN_EXPERTS_GPU"
-                )
             moe_meta.append(
                 {
                     "gate": serving_router(gate, torch.float32 if router_float32 else dtype),
@@ -2740,12 +2736,14 @@ class EmmyGenRunner:
                         stacks = store.get("profiles", {}).get(moe["layer"]) or [(None, store["layers"][moe["layer"]])]
                         for stack, (_, inputs) in zip(_expert_stacks(moe), stacks, strict=True):
                             stack["inputs"] = inputs
+                    split = emmy_config.gen_expert_slots(moe["num_experts"], moe["top_k"], len(_expert_stacks(moe)))
                     for m in _expert_stacks(moe):
                         if "position" in m:
                             m["position"] = m["position"].to("cuda")
                         num_e = m["num_experts"]
                         sizes = m["bytes"] = {n: t[0].numel() * t.element_size() for n, t in m["inputs"].items()}
-                        paging = emmy_config.gen_expert_slots(num_e, m["top_k"])
+                        # The layer's first experts are the resident ones, and a stack lists its experts in the layer's order.
+                        paging = split and (split[0], sum(e < split[1] for e in m.get("experts", range(num_e))))
                         # Paged: the first ``resident`` experts on the device for good, the rest in pinned, mapped host
                         # memory, and ``slots`` device slots the paging program moves those into (bound below); the
                         # routed path reads each expert at its home, a host one in place over the link. In place: the
@@ -2798,7 +2796,7 @@ class EmmyGenRunner:
                         self._slot_rows_sel = torch.zeros(max(widths), k, dtype=torch.int64, device="cuda")
                         self._slot_rows_partials = torch.empty(max(widths), k, h, dtype=partial_dtype, device="cuda")
                         shared += [(rows, self._slot_rows_sel[:rows], self._slot_rows_partials[:rows]) for rows in sorted(widths)]
-                    for m in (stack for moe in self._moe if moe is not None for stack in _expert_stacks(moe)):
+                    for pages, m in ((moe["num_experts"], stack) for moe in self._moe if moe is not None for stack in _expert_stacks(moe)):
                         m["slot_rows"] = {}
                         for rows, sel, partials in shared:
                             tiers = self._expert_tiers[m["group"]]
@@ -2808,12 +2806,14 @@ class EmmyGenRunner:
                                 raise RuntimeError("the fixed-slot program was compiled for another expert budget than the device holds")
                             # Unpaged, the instance is built over the layer's own expert tensors: lent at build, they take
                             # no arena backing, which would otherwise hold a dead copy of one layer's experts.
+                            # Paged, the plan stands as compiled, its tables and its paging program as long as the layer.
+                            short = "position" in m and "paging" not in m
                             prog, _ = _compile_split(
                                 slots["wrapper"],
                                 slots["examples"],
                                 None,
                                 slots["dtype"],
-                                plan=_slots_plan_over(slots["plan"], m["inputs"], m["num_experts"]) if "position" in m else slots["plan"],
+                                plan=_slots_plan_over(slots["plan"], m["inputs"], m["num_experts"]) if short else slots["plan"],
                                 aux_examples=slots["aux_examples"] if "paging" in m else {**(slots["aux_examples"] or {}), **m["inputs"]},
                                 weight_inputs=slots["weight_inputs"],
                                 arena=slots["arena"],
@@ -2830,10 +2830,12 @@ class EmmyGenRunner:
                                     for name, out in (("x", post.output_names[1]), ("shared", post.output_names[3])):
                                         p.alias_buffer(name, post.program.buffer_view(out)[:rows])
                             if "paging" in m:
+                                # A page per expert of the layer, as the program was compiled for: a rate profile's pages past
+                                # its own experts have no home behind them, and no pick names one.
                                 pager = emmy_runtime.Pager()
                                 for name, (on_device, raw, _) in m["inputs"].items():
                                     homes = (on_device.data_ptr(), raw.data_ptr())
-                                    pager.declare(device(), name, homes, (m["num_experts"], m["bytes"][name], *m["paging"]))
+                                    pager.declare(device(), name, homes, (pages, m["bytes"][name], *m["paging"]))
                                     pager.bind(p.executor, name)
                                 m["pager"] = pager
                             if rows == 1:

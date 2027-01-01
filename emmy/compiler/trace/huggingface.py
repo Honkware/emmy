@@ -2782,10 +2782,10 @@ def load_quantized_split(
             profiles_store[layer] = stacks
 
     # De-interleave the gate/up family once, so the wrapper's chunk-half split holds.
-    trunk = getattr(model, "model", model)
-    trunk = getattr(trunk, "language_model", trunk)
+    decoder = getattr(model, "model", model)
+    decoder = getattr(decoder, "language_model", decoder)
     interleaved = False
-    for block in trunk.layers:
+    for block in decoder.layers:
         parts = moe_block_parts(block.mlp) if hasattr(block, "mlp") else None
         if parts is not None:
             _, interleaved, _ = moe_expert_layout(parts[1])

@@ -1151,6 +1151,7 @@ def _host_runner(monkeypatch, model, store):
     import torch
 
     from emmy.compiler.backend.numpy import NumpyBackend
+    from emmy.compiler.graph import Graph
     from emmy.compiler.loader.binder import bind_constants
     from emmy.compiler.loader.quant import spell_trellis_inputs
     from emmy.serving import gen_runner, roofline
@@ -1158,17 +1159,21 @@ def _host_runner(monkeypatch, model, store):
     class Program:
         def __init__(self, graph):
             self.graph = graph
-            self.program = SimpleNamespace(plan=SimpleNamespace(launches=[]))
+            self.input_names, self.output_names = graph.inputs, graph.outputs
+            self.program = SimpleNamespace(plan=SimpleNamespace(launches=[]), alias_buffer=lambda *_: None, executor=self)
 
         def __call__(self, inputs):
             feed = bind_constants(self.graph, {}) | {name: tensor.numpy() for name, tensor in inputs.items()}
             result, _ = NumpyBackend().run(self.graph, input_data=feed)
             return torch.from_numpy(np.array(result.outputs[self.graph.outputs[0]]))
 
-    def spelled(wrapper, example_args, argnames, dtype, *, trellis_specs=None, **_):
-        graph = gen_runner.trace_split(wrapper, tuple(example_args), None) if trellis_specs else None
-        if graph is not None:
+    def spelled(wrapper, example_args, argnames, dtype, *, trellis_specs=None, paged_inputs=None, plan=None, **_):
+        if plan is not None:
+            return Program(plan), plan
+        graph = gen_runner.trace_split(wrapper, tuple(example_args), None) if trellis_specs else Graph()
+        if trellis_specs:
             spell_trellis_inputs(graph, trellis_specs)
+            graph.paged = {name: (0, 1, slots) for name, slots in paged_inputs or ()}
         return Program(graph), graph
 
     monkeypatch.setattr(gen_runner, "_compile_split", spelled)
@@ -1197,18 +1202,24 @@ def _host_runner(monkeypatch, model, store):
     return runner
 
 
-def _mixed_rate_runner(tmp_path, monkeypatch):
-    """The host runner over a checkpoint whose experts differ in rate inside one layer. Returns it with the split
-    load's store and the decoded reference weights."""
+def _mixed_rate_runner(tmp_path, monkeypatch, rates=_MIXED_RATES, stream=False):
+    """The host runner over a checkpoint whose experts differ in rate inside one layer, one expert per entry of
+    ``rates``. With ``stream`` the load holds the experts' shapes alone, as under an expert budget. Returns it with the
+    split load's store and the decoded reference weights."""
+    from functools import partial
+
     import torch
     import transformers
 
     from emmy.compiler.trace.huggingface import load_quantized_split
 
     cfg = _tiny_glm4_moe_config(transformers)
+    cfg.n_routed_experts = len(rates)
     torch.manual_seed(0)
-    ref = _exl3_moe_checkpoint(tmp_path, cfg, expert_rates=_MIXED_RATES)
-    model, store = load_quantized_split(tmp_path, torch.float16)
+    ref = _exl3_moe_checkpoint(tmp_path, cfg, expert_rates=rates)
+    model, store = load_quantized_split(tmp_path, torch.float16, experts="meta" if stream else True)
+    if stream:
+        store["read"] = partial(load_quantized_split, tmp_path, torch.float16, trunk=False)
     return _host_runner(monkeypatch, model, store), store, ref, cfg
 
 
@@ -1233,26 +1244,11 @@ def _lend_slot_stacks(runner, moe, num_experts, top_k, hidden):
     runner._slot_partials = torch.empty(top_k, hidden, dtype=torch.float16)
 
 
-def test_a_layer_whose_experts_differ_in_rate_serves_each_expert_at_its_own(tmp_path, monkeypatch):
-    """Experts at different rates share no code shape, so the loader stacks one tensor set per rate profile and the
-    runner compiles one program set per profile. Both the routed dispatch and the fixed-slot decode combine every row's
-    picks as the experts on their decoded weights do, whichever profile holds each pick."""
-    torch = pytest.importorskip("torch")
-    pytest.importorskip("transformers")
+def _assert_both_dispatches_serve(runner, moe, ref, cfg, pairs, monkeypatch):
+    """The routed dispatch and the fixed-slot decode each combine a row per pair of picks as the experts on their
+    decoded weights do."""
+    import torch
 
-    runner, store, ref, cfg = _mixed_rate_runner(tmp_path, monkeypatch)
-    assert 1 not in store["layers"]
-    assert [experts for experts, _ in store["profiles"][1]] == [[0, 2], [1], [3]]
-    assert [tuple(inputs[n].shape[-1] for n in ("w_gate", "w_up", "w_down")) for _, inputs in store["profiles"][1]] == [
-        (32, 32, 40),
-        (40, 40, 32),
-        (48, 48, 40),
-    ]
-    (moe,) = (m for m in runner._moe if m is not None)
-    assert moe["num_experts"] == cfg.n_routed_experts and [p["group"] for p in moe["profiles"]] == [0, 1, 2]
-
-    # Every pair of experts in both orders, so a row's picks fall in one profile or in two.
-    pairs = [(a, b) for a in range(4) for b in range(4) if a != b]
     assert cfg.num_experts_per_tok == 2
     indices = torch.tensor(pairs)
     scores = torch.rand(len(pairs), 2, dtype=torch.float16)
@@ -1274,11 +1270,34 @@ def test_a_layer_whose_experts_differ_in_rate_serves_each_expert_at_its_own(tmp_
     routed = runner._moe_combine(moe, xn)
     torch.testing.assert_close(routed.float(), expected, **tolerance)
 
-    _lend_slot_stacks(runner, moe, cfg.n_routed_experts, 2, cfg.hidden_size)
     for row in range(len(pairs)):
         monkeypatch.setattr(runner, "_route", lambda moe, x, token_ids, row=row: (scores[row : row + 1], indices[row : row + 1]))
         slot = runner._moe_combine_slots(moe, xn[row : row + 1])
         torch.testing.assert_close(slot.float(), expected[row : row + 1], **tolerance)
+
+
+def test_a_layer_whose_experts_differ_in_rate_serves_each_expert_at_its_own(tmp_path, monkeypatch):
+    """Experts at different rates share no code shape, so the loader stacks one tensor set per rate profile and the
+    runner compiles one program set per profile. Both the routed dispatch and the fixed-slot decode combine every row's
+    picks as the experts on their decoded weights do, whichever profile holds each pick."""
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+
+    runner, store, ref, cfg = _mixed_rate_runner(tmp_path, monkeypatch)
+    assert 1 not in store["layers"]
+    assert [experts for experts, _ in store["profiles"][1]] == [[0, 2], [1], [3]]
+    assert [tuple(inputs[n].shape[-1] for n in ("w_gate", "w_up", "w_down")) for _, inputs in store["profiles"][1]] == [
+        (32, 32, 40),
+        (40, 40, 32),
+        (48, 48, 40),
+    ]
+    (moe,) = (m for m in runner._moe if m is not None)
+    assert moe["num_experts"] == cfg.n_routed_experts and [p["group"] for p in moe["profiles"]] == [0, 1, 2]
+
+    # Every pair of experts in both orders, so a row's picks fall in one profile or in two.
+    pairs = [(a, b) for a in range(4) for b in range(4) if a != b]
+    _lend_slot_stacks(runner, moe, cfg.n_routed_experts, 2, cfg.hidden_size)
+    _assert_both_dispatches_serve(runner, moe, ref, cfg, pairs, monkeypatch)
 
 
 def test_a_mixed_rate_layer_combines_its_own_partials_where_a_uniform_one_sums_its_picks(tmp_path, monkeypatch):
@@ -1367,13 +1386,131 @@ def test_a_slots_plan_asks_for_the_memory_of_the_stack_it_reads():
     assert changed == {"input:w": (8 * 32, 3 * 32)}
 
 
-def test_experts_that_differ_in_rate_inside_a_layer_are_not_paged(tmp_path, monkeypatch):
+def _place_on_the_host(runner, monkeypatch):
+    """Run the runner's ``_ensure_device`` with host memory in place of the card's and of its driver's, and give the
+    dispatches stand-ins that read an expert where the card would: the routed one at the expert's home, a slot program
+    at its picks alone, each through the page table the pager was declared. Returns each declared geometry."""
+    import ctypes
+
+    import torch
+    from torch.overrides import TorchFunctionMode
+
+    from emmy import emmy_runtime
+    from emmy.compiler.backend.cuda import device, program
+    from emmy.serving.gen_runner import _expert_stacks
+
+    class Host(TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            if func is torch.Tensor.cuda:
+                return args[0].clone()
+            on_cpu = [a if isinstance(a, torch.Tensor) or str(a) != "cuda" else "cpu" for a in args]
+            return func(*on_cpu, **{n: "cpu" if n == "device" else a for n, a in (kwargs or {}).items()})
+
+    declared = []
+
+    class Pager:
+        """``pager.rs``'s page table of a buffer nothing has touched: every page at its home."""
+
+        def __init__(self):
+            self.tables = {}
+
+        def declare(self, _device, name, homes, geometry):
+            pages, page_bytes, _, resident = geometry
+            declared.append(geometry)
+            self.tables[name] = [
+                homes[0] + e * page_bytes if e < resident else homes[1] + (e - resident) * page_bytes for e in range(pages)
+            ]
+
+        def bind(self, executor, name):
+            vars(executor).setdefault("tables", {})[name] = self.tables[name]
+
+    driver = SimpleNamespace(cudaHostRegister=lambda *_: 0, cudaHostUnregister=lambda *_: 0)
+    monkeypatch.setattr(torch.cuda, "cudart", lambda: driver)
+    monkeypatch.setattr(torch.cuda, "check_error", lambda _: None)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (0, 0))
+    monkeypatch.setattr(program, "device_view", lambda raw: raw)
+    monkeypatch.setattr(device, "device", lambda: None)
+    monkeypatch.setattr(emmy_runtime, "Pager", Pager)
+    runner._dev_ready = False
+    with Host():
+        runner._ensure_device()
+
+    def at(address, like):
+        """One expert's page of a stack shaped and typed as ``like``."""
+        page = (ctypes.c_char * (like.shape[1:].numel() * like.element_size())).from_address(address)
+        return torch.frombuffer(page, dtype=like.dtype).view(like.shape[1:])
+
+    def launch(stack, xn, take, counts):
+        one, rows = runner._expert_tiers[stack["group"]]["one"], iter(xn[take])
+        outputs = [
+            one({"x": next(rows)[None], **{n: at(address, stack["inputs"][n][0]) for n, address, _ in stack["slices"][e]}})
+            for e, count in enumerate(counts)
+            for _ in range(count)
+        ]
+        return torch.cat(outputs), torch.arange(len(outputs))
+
+    def run_slots(slots, xn, scores, shared):
+        (stack,) = (s for moe in runner._moe if moe is not None for s in _expert_stacks(moe) if s["slots"] is slots)
+        weights = {}
+        for name, table in slots.tables.items():
+            like = stack["inputs"][name][0]
+            assert slots.graph.nodes[name].output.shape[0].as_static() == len(table)
+            # Every page the picks do not name is NaN: a pick that read one would show.
+            weights[name] = torch.full((len(table), *like.shape[1:]), float("nan") if like.is_floating_point() else 0, dtype=like.dtype)
+            for e in runner._slot_sel.tolist():
+                assert table[e] == stack["addrs"][name][e]
+                weights[name][e] = at(table[e], like)
+        runner._slot_partials.copy_(slots(weights | {"x": xn, "sel": runner._slot_sel}))
+
+    monkeypatch.setattr(runner, "_launch_experts", launch)
+    monkeypatch.setattr(runner, "_run_slots", run_slots)
+    return declared
+
+
+_NARROW, _MIDDLE, _WIDE = (2, 2, 2.5), (2.5, 2.5, 2), (3, 3, 2.5)
+
+
+@pytest.mark.parametrize(
+    "rates, budget, placed",
+    [
+        # Three profiles take two slots each of the budget's eight, and the layer's first two experts are resident: the
+        # only expert of the first profile, one of the second's four, none of the third's five.
+        (
+            [_NARROW, _MIDDLE, _WIDE, _WIDE, _MIDDLE, _MIDDLE, _WIDE, _WIDE, _MIDDLE, _WIDE],
+            8,
+            [([0], (2, 1)), ([1, 4, 5, 8], (2, 1)), ([2, 3, 6, 7, 9], (2, 0))],
+        ),
+        # The slots alone pass the budget: none is resident.
+        (_MIXED_RATES, 3, [([0, 2], (2, 0)), ([1], (2, 0)), ([3], (2, 0))]),
+        # One rate, one stack: the budget past a token's picks is resident.
+        ([_NARROW] * 4, 3, [([0, 1, 2, 3], (2, 1))]),
+    ],
+    ids=["mixed", "mixed-slots-past-the-budget", "one-rate"],
+)
+def test_a_paged_layer_serves_each_expert_at_its_own_rate(tmp_path, monkeypatch, rates, budget, placed):
+    """Below the expert count a layer's rate profiles page their stacks apart: each takes the slots of a token's picks,
+    since all of them can land in it, and the rest of the layer's budget holds the layer's first experts, whichever
+    profile each is in. Both dispatches read every expert where it was placed."""
     pytest.importorskip("torch")
     pytest.importorskip("transformers")
+    from emmy.serving.gen_runner import _expert_stacks
 
-    monkeypatch.setenv("EMMY_GEN_EXPERTS_GPU", "3")
-    with pytest.raises(NotImplementedError, match="layer 1: experts whose rates differ"):
-        _mixed_rate_runner(tmp_path, monkeypatch)
+    monkeypatch.setenv("EMMY_GEN_EXPERTS_GPU", str(budget))
+    runner, _, ref, cfg = _mixed_rate_runner(tmp_path, monkeypatch, rates, stream=True)
+    declared = _place_on_the_host(runner, monkeypatch)
+
+    (moe,) = (m for m in runner._moe if m is not None)
+    stacks = _expert_stacks(moe)
+    assert [(s.get("experts", list(range(s["num_experts"]))), s["paging"]) for s in stacks] == placed
+    # A slot program is compiled for a page per expert of the layer, and its pager is declared as many.
+    assert {(pages, slots) for pages, _, slots, _ in declared} == {(len(rates), 2)}
+    for stack, (experts, (_, resident)) in zip(stacks, placed, strict=True):
+        for name, (on_device, raw, _) in stack["inputs"].items():
+            assert (on_device.shape[0], raw.numel() // stack["bytes"][name]) == (resident, len(experts) - resident)
+
+    last = len(rates) - 1
+    pairs = [(0, 1), (1, 0), (2, 3), (last, 2), (0, last), (last - 1, 1)]
+    _assert_both_dispatches_serve(runner, moe, ref, cfg, pairs, monkeypatch)
 
 
 def test_load_quantized_split_compress_trunk_leaves_the_trunk_coded(tmp_path):

@@ -97,11 +97,12 @@ def checkpoint_experts(directory, dtype, index):
     """One MoE layer's routed experts read from a quantized checkpoint's shards, as the vLLM plugin's
     fixed-slot program takes them: ``(format, {program input: E-stacked tensor})``, an FP8 layer as its
     codes on the uint8 carrier beside their FP32 block scales (format ``f8e4m3``), any value in the
-    model's torch ``dtype``."""
+    model's torch ``dtype``. An EXL3 layer whose experts differ in rate has no one stack: ``None`` in place of the
+    tensors, and the export refuses the format."""
     from emmy.compiler.trace.huggingface import load_quantized_split
 
     _, store = load_quantized_split(directory, dtype, layer_range=(index, index + 1), trunk=False)
-    return store["fmt"], store["layers"][index]
+    return store["fmt"], store["layers"].get(index)
 
 
 @dataclass(frozen=True)
@@ -158,7 +159,7 @@ def load_drafter(model_id, revision, model, drafts, ckpt=None):
 
         def experts_of(_index):
             _, experts = load_quantized_split(directory, dtype, layer_range=(0, 1), trunk=False, config=text, mtp=True)
-            return experts["fmt"], experts["layers"][0]
+            return experts["fmt"], experts["layers"].get(0)
 
     prologue = build_mtp_prologue(type(decoder.norm), text.hidden_size, text.rms_norm_eps)
     names = {

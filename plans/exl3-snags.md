@@ -100,7 +100,17 @@ or against another tensor of its shape, gives a relative error of 1.37 or more.
 - Not checked: anything on a card, the lending of a short stack to a slot program and the whole-step capture among it.
 - Decode cost is open: the fixed-slot tier runs one program per profile of the layer, each on all the picks. The routed
   path runs only the experts a row picked, but cannot be captured. A first boot compiles a program set per profile.
-- Paging the experts of such a layer is refused.
+- Such a layer pages its experts under `EMMY_GEN_EXPERTS_GPU`: each profile pages its own stack, with the slots of a
+  token's picks, and what the budget has left holds the layer's first experts. Checked on CPU, through the runner's own
+  placement code with host memory in place of the card's: both dispatches match the decoded weights. Not checked: the
+  pinned memory, the paging program and the capture, which need a card.
+- The cost of paging it: the slots are per profile, so at `k` picks a token a layer of 12 profiles takes `12 * k`. A
+  budget below that is exceeded, and a profile with fewer experts than `k` holds slots it cannot fill.
+- Found on the way, and not particular to these layers: under an expert budget a checkpoint whose router stores a
+  correction bias (seen on a synthetic GLM one) failed as its experts were placed. The read of one layer's experts
+  reported the bias as missing, because a local variable of the loader hid its `trunk` argument. Fixed.
+- Native generation runs no EXL3 routed experts at any rate. It refused a layer of one rate by name and failed with a
+  `KeyError` on a mixed one; both now get the same refusal.
 - On Qwen4 a layer of one rate runs the slot program that sums its own picks. A rate profile holds only some of the
   picks, so it runs the form that returns their partials, in a shape group of its own.
 - Open: that partials program has no serving twin. The one-row slot twin of this architecture is the summed form alone,

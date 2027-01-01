@@ -133,13 +133,14 @@ paged (below). A MoE layer's section of the step is four programs in sequence, e
 Past its mixer, a MoE layer therefore runs three programs per step.
 
 A quantized MoE checkpoint's routed experts never load with its twin (below); they stay on the meta device. The export
-reads them from the shards a layer at a time, as the loader stacks them for the plugin (`checkpoint_experts`). An FP8
-layer's experts are their e4m3 codes on the uint8 carrier beside their FP32 block scales, so the step holds four expert
-inputs per layer (`layer{i}.w_gate_up`, `layer{i}.w_down` and a `_scale` for each). The fixed-slot program spells the
-codes as the plugin's does: the decode and the scale multiply are in the graph, and the device holds the codes. Each
-program reads a layer's experts as it compiles that layer, and the pack reads them once more as it writes their pages,
-so below the budget the host holds one layer's experts at a time. At or above it the experts are constants of
-each program, so the host holds them in every program's bytes until the pack is written.
+reads them from the shards a layer at a time, as the loader stacks them for the plugin (`checkpoint_experts`). EXL3
+experts are refused, as is every coded format but FP8. An FP8 layer's experts are their e4m3 codes on the uint8 carrier
+beside their FP32 block scales, so the step holds four expert inputs per layer (`layer{i}.w_gate_up`, `layer{i}.w_down`
+and a `_scale` for each). The fixed-slot program spells the codes as the plugin's does: the decode and the scale
+multiply are in the graph, and the device holds the codes. Each program reads a layer's experts as it compiles that
+layer, and the pack reads them once more as it writes their pages, so below the budget the host holds one layer's
+experts at a time. At or above it the experts are constants of each program, so the host holds them in every program's
+bytes until the pack is written.
 
 Below the budget, each expert input, codes and scales alike, is an input of the step paged along its expert axis, one
 expert per page, under the plugin's split of the budget (`config.gen_expert_slots`): the picks one decode launch lists

@@ -641,8 +641,8 @@ contract lives in [native/ARCHITECTURE.md](native/ARCHITECTURE.md); vLLM remains
   profile, for a stack of every expert, and each layer lends it the shorter stack it holds (`_slots_plan_over`): a pick
   is the only expert index a kernel reads. A layer of one rate runs as before. A Qwen4Exp layer of one rate runs the
   slot program that sums its picks (`slots_sum`); a profile holds only some of the picks, so it always runs the form
-  that returns their partials, in a shape group apart from a layer that has its rates throughout. A layer whose experts
-  differ in rate cannot be paged: a boot whose `EMMY_GEN_EXPERTS_GPU` budget is below the expert count is refused.
+  that returns their partials, in a shape group apart from a layer that has its rates throughout. Under an expert budget
+  (`EMMY_GEN_EXPERTS_GPU`, below) each profile pages its own stack.
 
   **EXL3 trunk.** Serving always requests the coded trunk from `load_quantized_split`; placeholder
   module parameters are never read. Birth-time spelling re-sources the traced constants from the
@@ -1263,8 +1263,12 @@ host memory. A quantized checkpoint's experts stream in under a budget: the load
 reads one layer's values after the compile and places it, resident experts on the device and the rest in pinned memory,
 before it reads the next. The host never holds every expert, nor the pinned pages beside the compile's workers. With the
 budget at or above the expert count nothing is paged: the stacked tensors sit in device memory and the same program
-gathers from them directly. Native preparation reads the same budget
-([`native/ARCHITECTURE.md`](native/ARCHITECTURE.md)).
+gathers from them directly. In a layer whose experts differ in rate, all of a token's picks can land in one rate
+profile, so every profile has its own pager with the slots of a token's picks, and the resident experts, still the
+layer's first ones, are what the budget has left: with `k` picks and `p` profiles, `p * k` slots. Where those alone
+pass the budget, no expert is resident and the device holds more than the budget. The slot program of a profile keeps
+a page per expert of the layer, as it was compiled; no pick names one past the profile's own. Native preparation reads
+the same budget ([`native/ARCHITECTURE.md`](native/ARCHITECTURE.md)).
 
 ### The attention workspace is invisible to the KV budget
 
