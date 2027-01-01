@@ -12,6 +12,7 @@ the EXACT published key sets, so the table is pinned without a GPU or a vLLM eng
 
 from __future__ import annotations
 
+import sys
 import types
 
 import numpy as np
@@ -392,27 +393,52 @@ def test_an_unloaded_ple_parameter_is_a_loud_failure():
         vllm_model_gen.EmmyGenModel.load_weights(model, iter(_ple_stream([key for key in PLE_KEYS if key != "key_proj.weight"])))
 
 
-def test_an_exl3_ngram_table_reaches_the_hosted_ple_as_values(tmp_path, monkeypatch):
-    """exllamav3 writes the n-gram table to a file of its own that the checkpoint's index does not list, so vLLM never
-    streams it. Its row shards are read from there and arrive as the values their codes decode to."""
-    key = "model.language_model.layers.{}.ple.ple_embedding.ngram_embedding"
-    (tmp_path / "model.safetensors.index.json").write_text('{"weight_map": {}}')
-    want = exl3_ngram_table(tmp_path, key.format(1), rows=[24, 24, 17], heads=4, dim=16, K=3)
-    ple = _FakeAttention(PLE_KEYS)
-    ple.ple_embedding = _FakeNGramEmbedding(["weight"])
-    model, _head = _model([])
-    model.fork_ple = torch.nn.ModuleDict({"1": ple})
+_FORK_PLE_MODULE = """
+import torch
+
+class VocabParallelEmbedding(torch.nn.Module):
+    def __init__(self, num_embeddings, embedding_dim, *, params_dtype, padding_size, prefix, quant_method=None):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.zeros(num_embeddings, embedding_dim, dtype=params_dtype))
+
+class Qwen4ExpPLELayer(torch.nn.Module):
+    def __init__(self, config, vllm_config, layer_idx, ple_dense_layer_id, prefix):
+        super().__init__()
+        if getattr(config, "ple_offload_embedding", None) is not False and config.old_card:
+            raise NotImplementedError("pinned-host PLE requires FP8 checkpoint storage")
+        self.ngram_embedding = VocabParallelEmbedding(65, 16, params_dtype=torch.float16, padding_size=1, prefix=prefix)
+"""
+
+
+@pytest.mark.parametrize("old_card", [False, True])
+def test_a_hosted_ple_reads_an_exl3_ngram_table_from_its_codes(tmp_path, monkeypatch, old_card):
+    """The fork's module takes the coded table where it builds its own, so the values are never allocated, and a card
+    the fork holds to an FP8 table boots too. Without a coded table the fork's own class is built, as configured."""
+    from emmy.serving.ngram_table import CodedNGramTable
+
+    fork = types.ModuleType("vllm.models.qwen4_exp.nvidia.ple_layer")
+    exec(_FORK_PLE_MODULE, fork.__dict__)
+    for name in ("vllm.models", "vllm.models.qwen4_exp", "vllm.models.qwen4_exp.nvidia"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, fork.__name__, fork)
+    monkeypatch.setattr("vllm.envs.VLLM_PLE_CPU_OFFLOAD", False, raising=False)
+    monkeypatch.setattr(vllm_model_gen, "get_tp_group", lambda: types.SimpleNamespace(world_size=1, rank_in_group=0))
     monkeypatch.setattr("emmy.compiler.trace.huggingface.quantized_checkpoint_dir", lambda model_id: tmp_path)
-    stream = [(name, w) for name, w in _ple_stream() if "ngram_embedding." not in name]
+    config = types.SimpleNamespace(ple_layer_ids=[2], old_card=old_card)
+    vllm_config = types.SimpleNamespace(model_config=types.SimpleNamespace(hf_config=config))
+    runner = types.SimpleNamespace(global_layer_id=lambda i: i)
+    build = lambda: vllm_model_gen._build_fork_ple(vllm_config, runner, 3, "model", "some/model")  # noqa: E731
+    own = fork.VocabParallelEmbedding
 
-    loaded = vllm_model_gen.EmmyGenModel.load_weights(model, iter(stream))
+    exl3_ngram_table(tmp_path, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", rows=[24, 24, 17], heads=4, dim=16)
+    (ple,) = build().values()
+    assert isinstance(ple.ngram_embedding, CodedNGramTable)
+    assert not list(ple.parameters())
+    assert fork.VocabParallelEmbedding is own and not hasattr(config, "ple_offload_embedding")
 
-    assert {f"fork_ple.1.{name}" for name, _ in ple.named_parameters()} <= loaded
-    assert ple.ple_embedding.names == ["layer_multipliers", *(f"ngram_embedding.shard_{i}.weight" for i in range(3))]
-    for i, values in enumerate(want):
-        np.testing.assert_array_equal(ple.ple_embedding.values[f"ngram_embedding.shard_{i}.weight"].numpy(), values)
-
-    model.start_layer, ple.ple_embedding.names = 1, []  # a stage whose one PLE layer is not the table's
-    with pytest.raises(ValueError, match="ngram_embedding.weight"):
-        vllm_model_gen.EmmyGenModel.load_weights(model, iter(stream))
-    assert not ple.ple_embedding.names
+    (tmp_path / "ngram_embedding.safetensors").unlink()
+    if old_card:
+        with pytest.raises(NotImplementedError, match="FP8"):
+            build()
+    else:
+        assert type(build()["1"].ngram_embedding) is own

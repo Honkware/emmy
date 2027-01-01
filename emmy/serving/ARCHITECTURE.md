@@ -588,12 +588,15 @@ contract lives in [native/ARCHITECTURE.md](native/ARCHITECTURE.md); vLLM remains
   offload process (`VLLM_PLE_CPU_OFFLOAD`), which would build the model again on the meta device. Placing the table
   itself there, the fork sizes the KV cache for it before vLLM widens the attention pages to the Gated DeltaNet state,
   and refuses the narrower pages, so a boot fixes the table's host share (`VLLM_QWEN4EXP_PLE_HOST_GIB`).
-  An EXL3 checkpoint codes the mixers' projections and the n-gram table, and the fork's modules hold no such codes, so
-  both reach them as values. `_decoded_mixer_weights` decodes each coded projection of the rank's layers out of the
-  stream and hands it on under its dense name. exllamav3 writes the n-gram table to `ngram_embedding.safetensors`, which
-  the checkpoint's index does not list and vLLM therefore never streams; `_ngram_table_weights` reads it and hands over
-  its row shards decoded, one at a time. The fork then keeps the table in the model dtype in device memory, 38 GiB for
-  Qwen4-35B-A3B. On a card older than Ampere it takes only an FP8 table and refuses the boot.
+  An EXL3 checkpoint codes the mixers' projections and the n-gram table, and the fork's modules hold no such codes.
+  `_decoded_mixer_weights` decodes each coded projection of the rank's layers out of the stream and hands it on under
+  its dense name. The n-gram table stays coded: `CodedNGramTable` (`ngram_table.py`) holds its rows in pinned host
+  memory, 19.4 GiB for Qwen4-35B-A3B against 38 GiB of values, split across the tensor-parallel ranks. A lookup reads
+  the coded rows over the link, 16 per token there, and decodes them on the device with tensor operations alone, so a
+  captured step replays it without waiting for the host. The fork's module allocates its table as it is built, so
+  `_coded_ngram_table` puts this class in the place of the one it builds; the fork's FP8 host placement and its
+  settings do not apply. The file decides: exllamav3 writes the table to `ngram_embedding.safetensors`, which the
+  checkpoint's index does not list and vLLM therefore never streams, and a checkpoint without it keeps the fork's table.
   `recipes/Qwen3.8-Flash-Next-NVFP4/serving-v100.env` pins the V100 serving shape with these settings. Of the GDN
   refusals below, a hosted layer takes only the fork's own: `mamba_cache_mode` "all". Captured decode steps and prefix
   caching need nothing more: the fork's modules keep their state in vLLM's blocks, which vLLM copies at a cached
@@ -1345,7 +1348,9 @@ list does not get the flooring treatment described above, so it can violate the 
 - `tests/serving/generation/test_gen_fork_attention_load.py` — no GPU, needs vllm: every published key of DeepSeek V4's
   attention and Qwen3.8-Flash-Next's sparse attention, Gated DeltaNet and n-gram PLE lands where the fork's module
   holds it, and an unmapped key, a doubled shard and an unloaded parameter fail loudly. An EXL3 checkpoint's coded
-  projections and n-gram table arrive there as their decoded values.
+  projections arrive there as their decoded values, and its n-gram table takes the place of the fork's.
+- `tests/serving/test_ngram_table.py`: no GPU. A lookup in the coded n-gram table gives the host reference's rows bit
+  for bit at every rate, only the codes are held, and the tensor-parallel ranks' shares sum to the table.
 - `tests/serving/generation/test_vllm_plugin_qwen4_exp_gpu.py` — `perf`-marked, runs only in the pinned 1Cat image on
   sm_70: a tiny Qwen3.8-Flash-Next builds under a real vLLM config with the fork's modules registered, the class
   declares the state the hosted Gated DeltaNet layers hold, the checkpoint's weights load into the fork's modules,

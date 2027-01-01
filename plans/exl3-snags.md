@@ -114,19 +114,17 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
 - Two more gaps sat beside it. The token embedding is coded too, in a row format of its own that nothing in Emmy read:
   it stayed without values and the runner failed on it. And the n-gram table sits in `ngram_embedding.safetensors`,
   which the checkpoint's index does not list, so vLLM never streams it.
-- Now all three are decoded to values at load, and the fork's modules get them under the names of a dense checkpoint.
+- Now the projections and the token embedding are decoded to values at load. The n-gram table stays in its codes in
+  pinned host memory, and a lookup decodes the rows it reads on the device, in place of the fork's own table.
 - Checked on CPU against the unquantized model's own tensors: eight mixer projections (5 bits, relative error 0.037 to
   0.049), 900 embedding rows and 2000 n-gram rows (8 bits, 0.0043 to 0.0050). The n-gram rows equal exllamav3's own
   codec bit for bit, the embedding rows to one fp16 rounding. Every mixer name in the file's index lands on a
-  parameter name of the fork's modules, and the fork's own n-gram loader, run on CPU, fills its table from the decoded
-  shards.
-- Not checked: a boot. It needs the fork's compiled build, a card and the full weights.
-- Open: where the n-gram table lives. As values the fork holds it in the model dtype in device memory, 38 GiB for a
-  model whose other files take 12.9 GB, and on a card older than Ampere it takes an FP8 table only and refuses the
-  boot. Two ways out: re-encode the values to FP8 at load (19 GiB, which the fork can keep in host memory; measured on
-  4000 rows, the error grows from 0.0043 to 0.027), or keep the codes in host memory and decode the rows a step reads
-  (19 GiB, no added error, a lookup of our own in place of the fork's).
-- Decoding the table took 0.8 s per row shard on 4 cores, so about 100 s for the 128, besides reading 21 GB.
+  parameter name of the fork's modules. The coded table's lookup equals the decoded rows bit for bit on 4000 real rows,
+  250 under each hash head, and inside the fork's own n-gram module, run on CPU.
+- Not checked: a boot, and the lookup on a card (its time, its replay from a captured graph, tensor parallelism). It
+  needs the fork's compiled build, a card and the full weights.
+- The table takes 19.4 GiB of host memory across the ranks, where values took 38 GiB on the device. The
+  fork's refusal of a table that is not FP8 on a card older than Ampere no longer applies to it.
 - Open: the release name. Transformers 5.19 and the fork do not know `qwen4_moe`, so vLLM stops at the config, before
   any weight, and `emmy serve` cannot read the config either and so leaves out the overrides an EXL3 model needs
   (entry 11).

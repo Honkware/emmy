@@ -31,9 +31,10 @@ See ``_SharedRawEmbedding``.
 
 from __future__ import annotations
 
-import itertools
+import copy
 import logging
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass, fields
 
 import numpy as np
@@ -421,17 +422,6 @@ def _decoded_mixer_weights(weights, layers):
         yield f"{base}.weight", torch.from_numpy(np.ascontiguousarray(decode_exl3_linear(**coded.pop(base)).T))
 
 
-def _ngram_table_weights(model_id, start_layer, fork_ple):
-    """The EXL3-coded n-gram table of each hosted PLE as the row shards of values its module loads. vLLM streams only
-    the files the checkpoint's index lists, and exllamav3 writes this table to one the index does not."""
-    from emmy.compiler.loader.exl3 import ngram_table_values
-    from emmy.compiler.trace.huggingface import quantized_checkpoint_dir
-
-    if (qdir := quantized_checkpoint_dir(model_id)) is not None:
-        sites = tuple(f"model.language_model.layers.{start_layer + int(local)}.ple." for local in fork_ple)
-        yield from ((name, torch.from_numpy(rows)) for name, rows in ngram_table_values(qdir, lambda table: table.startswith(sites)))
-
-
 def _build_fork_attention(vllm_config, runner, n_layers, prefix):
     """One engine-owned attention sublayer per local decoder layer of a hyper-connection model.
 
@@ -611,12 +601,47 @@ def _fork_one_pass_norms(layers):
         norm._forward_method = forward
 
 
-def _build_fork_ple(vllm_config, runner, n_layers, prefix):
+@contextmanager
+def _coded_ngram_table(config, model_id, layer):
+    """While open, the fork's n-gram module builds ``layer``'s table as a :class:`CodedNGramTable` where the checkpoint
+    codes it, over the file exllamav3 writes beside the indexed shards. The module allocates its own table as it is
+    built, in values on the device, so the class it builds is replaced rather than the finished table. Yields the config
+    to build from: a copy that turns off the fork's own host placement, which takes an FP8 table only."""
+    from vllm.models.qwen4_exp.nvidia import ple_layer
+
+    from emmy.compiler.loader.exl3 import NGRAM_FILE
+    from emmy.compiler.trace.huggingface import quantized_checkpoint_dir
+
+    qdir = quantized_checkpoint_dir(model_id)
+    if qdir is None or not (path := qdir / NGRAM_FILE).exists():
+        yield config
+        return
+    from emmy.serving.ngram_table import CodedNGramTable
+
+    tp, reduce = get_tp_group(), None
+    if tp.world_size > 1:
+        from vllm.distributed import tensor_model_parallel_all_reduce as reduce
+
+    def table(num_embeddings, embedding_dim, *, params_dtype, **_):
+        key = f"model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding"
+        shard = (tp.rank_in_group, tp.world_size)
+        return CodedNGramTable(path, key, num_embeddings, embedding_dim, params_dtype, shard=shard, reduce=reduce)
+
+    config = copy.copy(config)
+    config.ple_offload_embedding = False
+    own, ple_layer.VocabParallelEmbedding = ple_layer.VocabParallelEmbedding, table
+    try:
+        yield config
+    finally:
+        ple_layer.VocabParallelEmbedding = own
+
+
+def _build_fork_ple(vllm_config, runner, n_layers, prefix, model_id):
     """The fork's n-gram PLE (``Qwen4ExpPLELayer``) for each local layer that reads it, keyed by the local index as a
     string. Qwen3.8-Flash-Next's ``ple_layer_ids`` name those layers one-indexed. The module holds the n-gram table and
     its lookup, the gate and the short convolution, and declares the convolution's per-request history as vLLM state
     under the absolute layer's ``ple`` prefix. Its table is numbered densely over the PLE layers, as the fork's own
-    model numbers it."""
+    model numbers it. An EXL3 checkpoint's coded table takes the place of the fork's (``_coded_ngram_table``)."""
     config = getattr(vllm_config.model_config.hf_config, "text_config", vllm_config.model_config.hf_config)
     ids = sorted(set(getattr(config, "ple_layer_ids", None) or ()))
     if not ids:
@@ -629,13 +654,18 @@ def _build_fork_ple(vllm_config, runner, n_layers, prefix):
         # runner cannot be built on.
         raise ValueError("Emmy reads Qwen3.8-Flash-Next's n-gram table inside the worker; serve with VLLM_PLE_CPU_OFFLOAD=0")
 
-    return {
-        str(i): Qwen4ExpPLELayer(
-            config, vllm_config=vllm_config, layer_idx=layer, ple_dense_layer_id=ids.index(layer + 1), prefix=f"{prefix}.layers.{layer}.ple"
-        )
-        for i in range(n_layers)
-        if (layer := runner.global_layer_id(i)) + 1 in ids
-    }
+    layers = {}
+    for i in range(n_layers):
+        if (layer := runner.global_layer_id(i)) + 1 in ids:
+            with _coded_ngram_table(config, model_id, layer) as layer_config:
+                layers[str(i)] = Qwen4ExpPLELayer(
+                    layer_config,
+                    vllm_config=vllm_config,
+                    layer_idx=layer,
+                    ple_dense_layer_id=ids.index(layer + 1),
+                    prefix=f"{prefix}.layers.{layer}.ple",
+                )
+    return layers
 
 
 class _SharedRawEmbedding(nn.Module):
@@ -999,7 +1029,7 @@ class EmmyGenModel(nn.Module, SupportsPP, SupportsMRoPE):
             self.fork_attn = nn.ModuleList(_build_fork_attention(vllm_config, self.runner, n_layers, prefix))
             if any(isinstance(module, MambaBase) for module in self.fork_attn):
                 self._check_gdn_serving(vllm_config, hosted=True)
-            self.fork_ple = nn.ModuleDict(_build_fork_ple(vllm_config, self.runner, n_layers, prefix))
+            self.fork_ple = nn.ModuleDict(_build_fork_ple(vllm_config, self.runner, n_layers, prefix, self._model_id))
             # The sublayers' one argument beside positions and hidden states: DeepSeek's takes
             # ``llama_4_scaling``, Qwen's sparse attention an ``output`` buffer.
             self._fork_attn_args = {"output": None} if getattr(config, "indexer_n_heads", None) is not None else {"llama_4_scaling": None}
@@ -1383,8 +1413,8 @@ class EmmyGenModel(nn.Module, SupportsPP, SupportsMRoPE):
         (``_fork_attention_dest`` spells the destination and fused shard). The ownership table is enforced loudly BOTH ways —
         an attention key that maps to no fork parameter raises, and a fork parameter the stream did
         not fully load raises — because vLLM's strict check waives the fork's fp8-quantized
-        parameters the same way it waives the head's. An EXL3 checkpoint's coded mixer projections and n-gram table
-        reach the fork as values (``_decoded_mixer_weights``, ``_ngram_table_weights``). The checkpoint's other
+        parameters the same way it waives the head's. An EXL3 checkpoint's coded mixer projections
+        reach the fork as values (``_decoded_mixer_weights``). The checkpoint's other
         families need no claim: the runner already loaded the trunk, experts and embedding at construction, ``head.weight``
         is the published spelling of ``lm_head.weight``, and the MTP head serves no twin."""
         is_last_rank = getattr(self, "_is_last_rank", True)
@@ -1415,8 +1445,6 @@ class EmmyGenModel(nn.Module, SupportsPP, SupportsMRoPE):
             fork_params = [dict(module.named_parameters()) for module in fork_attn]
             fork_loaded: dict[tuple[int, str], set] = {}
             weights = _decoded_mixer_weights(weights, range(self.start_layer, self.end_layer))
-        if fork_ple:
-            weights = itertools.chain(weights, _ngram_table_weights(self._model_id, self.start_layer, fork_ple))
         if (is_last_rank and coded is None) or self.sinks is not None or fork_params is not None:
             for name, w in weights:
                 if is_last_rank and name in ("lm_head.weight", "head.weight") and coded is None:

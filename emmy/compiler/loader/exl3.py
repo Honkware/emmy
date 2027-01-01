@@ -29,7 +29,6 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -51,7 +50,7 @@ _TILE_BATCH = 32768  # tiles per vectorized batch — bounds the uint64 window t
 _RING_BATCH = 4096  # rings per vectorized batch of an embedding table: its temporaries stay in cache
 
 #: The file exllamav3 writes an n-gram embedding table to. ``model.safetensors.index.json`` does not list it.
-_NGRAM_FILE = "ngram_embedding.safetensors"
+NGRAM_FILE = "ngram_embedding.safetensors"
 
 
 def _tile_perm() -> np.ndarray:
@@ -306,6 +305,16 @@ def decode_exl3_linear(
     return fold_hadamard(decode_trellis(trellis, _codebook_id(mcg, mul1)), suh, svh)
 
 
+def row_rate(width: int, groups: int, dim: int) -> int:
+    """The rate K of an embedding table's coded rows, each ``width`` int16 words holding ``groups`` rings of ``dim``
+    values. Rows have whole rates only."""
+    words, rem = divmod(width, groups)
+    K, odd = divmod((words - 1) * 16, dim)
+    if rem or odd or not 1 <= K <= 8:
+        raise ValueError(f"rows of {width} words do not encode a rate over {groups} x {dim} values: K must be 1..8")
+    return K
+
+
 def decode_rows(rows: np.ndarray, *, signs=None, head_bias=None, heads=None) -> np.ndarray:
     """Reconstruct fp16 rows ``(N, dim)`` of a coded embedding table (exllamav3's ``ngram_codec.py``).
 
@@ -320,10 +329,7 @@ def decode_rows(rows: np.ndarray, *, signs=None, head_bias=None, heads=None) -> 
       its head's bias.
     """
     groups, dim = signs.shape if signs is not None else (1, head_bias.shape[1])
-    words, rem = divmod(rows.shape[1], groups)
-    K, odd = divmod((words - 1) * 16, dim)
-    if rem or odd or not 1 <= K <= 8:
-        raise ValueError(f"rows of {rows.shape[1]} words do not encode a rate over {groups} x {dim} values: K must be 1..8")
+    K, words = row_rate(rows.shape[1], groups, dim), rows.shape[1] // groups
     table = codebook_values(np.arange(1 << 16, dtype=np.uint16), 2).astype(np.float32)
     rotation = sylvester_hadamard(dim).astype(np.float32) / np.sqrt(np.float32(dim)) if signs is not None else None
     word, shift = np.divmod(np.arange(dim) * K, 16)
@@ -344,30 +350,6 @@ def decode_rows(rows: np.ndarray, *, signs=None, head_bias=None, heads=None) -> 
             values += head_bias[heads[lo : lo + step]].astype(np.float32)
         out[lo : lo + step] = values.reshape(-1, groups * dim)
     return out
-
-
-def ngram_table_values(model_dir: str | Path, owned) -> Iterator[tuple[str, np.ndarray]]:
-    """The row shards of a checkpoint's coded n-gram tables, decoded one at a time under the names an uncoded table
-    has: ``(<table>.shard_<i>.weight, fp16 rows)``. ``owned(table)`` picks the tables to read. Nothing where the
-    checkpoint has no such file (:data:`_NGRAM_FILE`)."""
-    from safetensors import safe_open  # noqa: PLC0415
-
-    path = Path(model_dir) / _NGRAM_FILE
-    if not path.exists():
-        return
-    with safe_open(path, framework="numpy") as f, ThreadPoolExecutor() as pool:
-        for table in [key.removesuffix(".head_offsets") for key in f.keys() if key.endswith(".head_offsets")]:
-            if not owned(table):
-                continue
-            bias, offsets = f.get_tensor(f"{table}.head_bias"), f.get_tensor(f"{table}.head_offsets")
-            first = 0
-            for i in range(sum(key.startswith(f"{table}.shard_") for key in f.keys())):
-                rows = f.get_tensor(f"{table}.shard_{i}.trellis")
-                heads = np.searchsorted(offsets, np.arange(first, first + len(rows)), side="right") - 1
-                first += len(rows)
-                blocks = (slice(lo, lo + _TILE_BATCH) for lo in range(0, len(rows), _TILE_BATCH))
-                parts = [pool.submit(decode_rows, rows[b], head_bias=bias, heads=heads[b]) for b in blocks]
-                yield f"{table}.shard_{i}.weight", np.concatenate([part.result() for part in parts])
 
 
 def coded_tensor_storage(model_id_or_path: str, hf_config=None, *, revision: str | None = None) -> dict:
