@@ -31,6 +31,7 @@ See ``_SharedRawEmbedding``.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import re
 from dataclasses import dataclass, fields
@@ -265,8 +266,8 @@ def _rope_cache_limit(model_config, config) -> int:
     return int(getattr(model_config, "max_model_len", None) or getattr(config, "max_position_embeddings", 8192))
 
 
-#: The ``lm_head`` sibling leaves an EXL3 checkpoint stores in place of a plain ``.weight``.
-_CODED_HEAD_LEAVES = ("trellis", "suh", "svh", "mcg", "mul1")
+#: The sibling leaves an EXL3 checkpoint stores for a coded linear in place of a plain ``.weight``.
+_EXL3_LEAVES = ("trellis", "suh", "svh", "mcg", "mul1")
 #: Output rows an NVFP4 head decodes at a time, bounding the f32 host copy while the trunk is resident.
 _NVFP4_HEAD_ROWS = 1024
 
@@ -287,7 +288,7 @@ def _coded_lm_head_source(model_id: str) -> dict | None:
         return None
     from emmy.compiler.loader.safetensors import load_sources_by_path
 
-    src = load_sources_by_path(str(qdir), [f"lm_head.{leaf}" for leaf in _CODED_HEAD_LEAVES])
+    src = load_sources_by_path(str(qdir), [f"lm_head.{leaf}" for leaf in _EXL3_LEAVES])
     return src if "lm_head.trellis" in src else None
 
 
@@ -400,6 +401,35 @@ def _fork_attention_dest(rel):
         if rel.startswith(source):
             return fused + rel[len(source) :], shard
     return rel, None
+
+
+def _decoded_mixer_weights(weights, layers):
+    """The checkpoint stream with the EXL3-coded projections of the hosted mixers of ``layers`` as values: the fork's
+    modules hold no coded weight. A module's leaves are decoded once the stream has ended, since a codebook marker that
+    came late would change its codebook. Every other tensor passes through."""
+    from emmy.compiler.loader.exl3 import decode_exl3_linear
+
+    coded: dict[str, dict] = {}
+    for name, w in weights:
+        base, _, leaf = name.rpartition(".")
+        site = _fork_attention_key(name) if leaf in _EXL3_LEAVES else None
+        if site is not None and site[0] in layers:
+            coded.setdefault(base, {})[leaf] = w.cpu().numpy()
+        else:
+            yield name, w
+    for base in list(coded):
+        yield f"{base}.weight", torch.from_numpy(np.ascontiguousarray(decode_exl3_linear(**coded.pop(base)).T))
+
+
+def _ngram_table_weights(model_id, start_layer, fork_ple):
+    """The EXL3-coded n-gram table of each hosted PLE as the row shards of values its module loads. vLLM streams only
+    the files the checkpoint's index lists, and exllamav3 writes this table to one the index does not."""
+    from emmy.compiler.loader.exl3 import ngram_table_values
+    from emmy.compiler.trace.huggingface import quantized_checkpoint_dir
+
+    if (qdir := quantized_checkpoint_dir(model_id)) is not None:
+        sites = tuple(f"model.language_model.layers.{start_layer + int(local)}.ple." for local in fork_ple)
+        yield from ((name, torch.from_numpy(rows)) for name, rows in ngram_table_values(qdir, lambda table: table.startswith(sites)))
 
 
 def _build_fork_attention(vllm_config, runner, n_layers, prefix):
@@ -1353,8 +1383,9 @@ class EmmyGenModel(nn.Module, SupportsPP, SupportsMRoPE):
         (``_fork_attention_dest`` spells the destination and fused shard). The ownership table is enforced loudly BOTH ways —
         an attention key that maps to no fork parameter raises, and a fork parameter the stream did
         not fully load raises — because vLLM's strict check waives the fork's fp8-quantized
-        parameters the same way it waives the head's. The checkpoint's other families need no claim:
-        the runner already loaded the trunk, experts and embedding at construction, ``head.weight``
+        parameters the same way it waives the head's. An EXL3 checkpoint's coded mixer projections and n-gram table
+        reach the fork as values (``_decoded_mixer_weights``, ``_ngram_table_weights``). The checkpoint's other
+        families need no claim: the runner already loaded the trunk, experts and embedding at construction, ``head.weight``
         is the published spelling of ``lm_head.weight``, and the MTP head serves no twin."""
         is_last_rank = getattr(self, "_is_last_rank", True)
         coded_spec = getattr(self, "_coded_head_spec", None)
@@ -1383,6 +1414,9 @@ class EmmyGenModel(nn.Module, SupportsPP, SupportsMRoPE):
         if fork_attn is not None:
             fork_params = [dict(module.named_parameters()) for module in fork_attn]
             fork_loaded: dict[tuple[int, str], set] = {}
+            weights = _decoded_mixer_weights(weights, range(self.start_layer, self.end_layer))
+        if fork_ple:
+            weights = itertools.chain(weights, _ngram_table_weights(self._model_id, self.start_layer, fork_ple))
         if (is_last_rank and coded is None) or self.sinks is not None or fork_params is not None:
             for name, w in weights:
                 if is_last_rank and name in ("lm_head.weight", "head.weight") and coded is None:

@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import types
 
+import numpy as np
 import pytest
+
+from tests.support.checkpoints import exl3_linear_tensors, exl3_ngram_table
 
 torch = pytest.importorskip("torch")
 vllm_model_gen = pytest.importorskip("emmy.serving.vllm_model_gen")
@@ -101,8 +104,8 @@ class _FakeAttention(torch.nn.Module):
                 parent = child
             size = N_HEADS if leaf == "attn_sink" else 2
             param = torch.nn.Parameter(torch.zeros(size), requires_grad=False)
-            param.loads = []
-            param.weight_loader = lambda p, w, shard=None, _param=param: _param.loads.append(shard)
+            param.loads, param.values = [], {}
+            param.weight_loader = lambda p, w, shard=None, _param=param: (_param.loads.append(shard), _param.values.update({shard: w}))
             parent.register_parameter(leaf, param)
 
 
@@ -293,6 +296,38 @@ def test_qwen_gated_deltanet_keys_land_where_the_fork_expects_them():
             assert param.loads == [None], f"{dest}: loads {param.loads}"
 
 
+@pytest.mark.parametrize("site,dests", [("self_attn", QSA_DEST), ("linear_attn", GDN_DEST)])
+def test_exl3_coded_mixer_weights_reach_the_fork_as_values(site, dests):
+    """An EXL3 checkpoint codes a mixer's projections, at the rate and codebook the file says, and stores the rest
+    dense. The fork's modules hold no coded weight, so each arrives as the weight its codes decode to, in the layout of
+    a dense checkpoint; another stage's codes and the experts' are not claimed."""
+    dense = {"q_norm.weight", "k_norm.weight", "norm.weight", "in_proj_a.weight", "in_proj_b.weight", "conv1d.weight"}
+    codes = [(2, 0), (4, 1), (2.5, 2), (1.5, 2)]
+    layer = _FakeAttention(sorted({dest for dest, _shard in dests.values()}))
+    model, _head = _model([layer])
+    model.start_layer, model.end_layer = 3, 4
+    base = "model.language_model.layers"
+    stream, values = [("lm_head.weight", torch.zeros(8, 4))], {}
+    for i, key in enumerate(dests):
+        if key in dense or "layernorm" in key or not key.endswith(".weight"):
+            stream.append((f"{base}.3.{site}.{key}", torch.zeros(2)))
+            continue
+        rate, cb = codes[i % len(codes)]
+        coded, values[key] = exl3_linear_tensors(f"{base}.3.{site}.{key.removesuffix('.weight')}", 256, 128, K=rate, cb=cb)
+        stream += coded.items()
+    stream += exl3_linear_tensors(f"{base}.2.{site}.q_proj", 128, 128)[0].items()
+    stream += exl3_linear_tensors(f"{base}.3.mlp.experts.0.up_proj", 128, 128)[0].items()
+
+    loaded = vllm_model_gen.EmmyGenModel.load_weights(model, iter(stream[::-1]))
+
+    params = dict(layer.named_parameters())
+    assert {name for name in loaded if name.startswith("fork_attn.")} == {f"fork_attn.0.{dest}" for dest in params}
+    assert len(values) >= 3
+    for key, want in values.items():
+        dest, shard = dests[key]
+        np.testing.assert_array_equal(params[dest].values[shard].numpy(), want)
+
+
 def test_a_double_loaded_attention_weight_is_a_loud_failure():
     """Two checkpoint keys landing on one destination shard would silently let the later one win."""
     model, _head = _model(_fake_layers())
@@ -310,14 +345,16 @@ TABLE_KEYS = ["layer_multipliers", "ngram_embedding.shard_0.weight", "ngram_embe
 class _FakeNGramEmbedding(torch.nn.Module):
     """Loads itself, as the fork's n-gram embedding does: the row shards fill its one table."""
 
-    def __init__(self):
+    def __init__(self, params=("weight", "weight_scale")):
         super().__init__()
-        self.ngram_embedding = _FakeAttention(["weight", "weight_scale"])
-        self.names = []
+        self.ngram_embedding = _FakeAttention(params)
+        self.names, self.values = [], {}
 
     def load_weights(self, weights):
-        names = [name for name, _w in weights]
+        weights = dict(weights)
+        names = list(weights)
         self.names += names
+        self.values |= weights
         return {"ngram_embedding.weight" if ".shard_" in name else name for name in names}
 
 
@@ -353,3 +390,29 @@ def test_an_unloaded_ple_parameter_is_a_loud_failure():
     model.fork_ple = torch.nn.ModuleDict({"1": ple})
     with pytest.raises(ValueError, match="key_proj.weight"):
         vllm_model_gen.EmmyGenModel.load_weights(model, iter(_ple_stream([key for key in PLE_KEYS if key != "key_proj.weight"])))
+
+
+def test_an_exl3_ngram_table_reaches_the_hosted_ple_as_values(tmp_path, monkeypatch):
+    """exllamav3 writes the n-gram table to a file of its own that the checkpoint's index does not list, so vLLM never
+    streams it. Its row shards are read from there and arrive as the values their codes decode to."""
+    key = "model.language_model.layers.{}.ple.ple_embedding.ngram_embedding"
+    (tmp_path / "model.safetensors.index.json").write_text('{"weight_map": {}}')
+    want = exl3_ngram_table(tmp_path, key.format(1), rows=[24, 24, 17], heads=4, dim=16, K=3)
+    ple = _FakeAttention(PLE_KEYS)
+    ple.ple_embedding = _FakeNGramEmbedding(["weight"])
+    model, _head = _model([])
+    model.fork_ple = torch.nn.ModuleDict({"1": ple})
+    monkeypatch.setattr("emmy.compiler.trace.huggingface.quantized_checkpoint_dir", lambda model_id: tmp_path)
+    stream = [(name, w) for name, w in _ple_stream() if "ngram_embedding." not in name]
+
+    loaded = vllm_model_gen.EmmyGenModel.load_weights(model, iter(stream))
+
+    assert {f"fork_ple.1.{name}" for name, _ in ple.named_parameters()} <= loaded
+    assert ple.ple_embedding.names == ["layer_multipliers", *(f"ngram_embedding.shard_{i}.weight" for i in range(3))]
+    for i, values in enumerate(want):
+        np.testing.assert_array_equal(ple.ple_embedding.values[f"ngram_embedding.shard_{i}.weight"].numpy(), values)
+
+    model.start_layer, ple.ple_embedding.names = 1, []  # a stage whose one PLE layer is not the table's
+    with pytest.raises(ValueError, match="ngram_embedding.weight"):
+        vllm_model_gen.EmmyGenModel.load_weights(model, iter(stream))
+    assert not ple.ple_embedding.names

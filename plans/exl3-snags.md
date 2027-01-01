@@ -86,7 +86,7 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
   synthetic model with a layer of each kind matches the decoded weights through the fixed slots.
 - Open: that partials program has no serving twin. The one-row slot twin of this architecture is the summed form alone,
   so a golden filled from the twins misses the slot kernels of every mixed layer, and a boot picks them unmeasured.
-- This model still cannot be served: entry 15.
+- What else stands before this model can be served: entry 15.
 
 ### 12a. The packed EXL3 head has no serving twin
 
@@ -105,13 +105,35 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
 - `test_laguna_coded_expert_inputs_are_spelled_per_allocation_profile` is skipped with `global greedy ranking still
   traverses the full coded-expert schedule space`. It is the cost of entry 1, seen on the expert program.
 
-### 15. A coded mixer has no reader in the hyper-connection serving path
+### 15. What the 1Cat fork runs of a hyper-connection model was stored in codes it cannot read
 
-- In serving, the 1Cat fork's modules run this architecture's attention, Gated DeltaNet and n-gram layer. The model in
-  entry 9 stores their projections and the n-gram table as EXL3 codes, and nothing in Emmy decodes those for the fork.
-- So the twins of entries 10 and 11 can be built, but the model cannot be served yet, apart from entry 9 as well.
-- Read from the code. No boot was tried: it needs the fork, a card and the full weights.
-- Its multi-token-prediction head is coded too and is not in the allocation file, so it has no twins.
+- In serving, the fork's modules run this architecture's attention, Gated DeltaNet and n-gram layer. The model in
+  entry 9 stores 140 of their projections and the n-gram table as EXL3 codes. The load stopped at the first one:
+  `attention checkpoint key ... maps to 'qkv_proj.trellis', which is not a parameter of the fork's attention
+  sublayer`.
+- Two more gaps sat beside it. The token embedding is coded too, in a row format of its own that nothing in Emmy read:
+  it stayed without values and the runner failed on it. And the n-gram table sits in `ngram_embedding.safetensors`,
+  which the checkpoint's index does not list, so vLLM never streams it.
+- Now all three are decoded to values at load, and the fork's modules get them under the names of a dense checkpoint.
+- Checked on CPU against the unquantized model's own tensors: eight mixer projections (5 bits, relative error 0.037 to
+  0.049), 900 embedding rows and 2000 n-gram rows (8 bits, 0.0043 to 0.0050). The n-gram rows equal exllamav3's own
+  codec bit for bit, the embedding rows to one fp16 rounding. Every mixer name in the file's index lands on a
+  parameter name of the fork's modules, and the fork's own n-gram loader, run on CPU, fills its table from the decoded
+  shards.
+- Not checked: a boot. It needs the fork's compiled build, a card and the full weights.
+- Open: where the n-gram table lives. As values the fork holds it in the model dtype in device memory, 38 GiB for a
+  model whose other files take 12.9 GB, and on a card older than Ampere it takes an FP8 table only and refuses the
+  boot. Two ways out: re-encode the values to FP8 at load (19 GiB, which the fork can keep in host memory; measured on
+  4000 rows, the error grows from 0.0043 to 0.027), or keep the codes in host memory and decode the rows a step reads
+  (19 GiB, no added error, a lookup of our own in place of the fork's).
+- Decoding the table took 0.8 s per row shard on 4 cores, so about 100 s for the 128, besides reading 21 GB.
+- Open: the release name. Transformers 5.19 and the fork do not know `qwen4_moe`, so vLLM stops at the config, before
+  any weight, and `emmy serve` cannot read the config either and so leaves out the overrides an EXL3 model needs
+  (entry 11).
+- Open: the multi-token-prediction head. It is coded too (attention and shared expert at 4 bits, 256 experts at 2) and
+  is not in the allocation file, so it has no twins. Emmy serves only the Qwen3.5 heads; this one runs as the fork's
+  own draft model, whose loader reads no EXL3. Serving without speculative decoding does not read it.
+- `emmy compile` of the whole model still refuses a coded embedding.
 
 ## Fixed on this branch
 
@@ -149,7 +171,8 @@ the 4.0bpw revision (28 layers, hidden 1024, 197 coded linears).
 - The config is now read as `qwen4_exp`, with the `qwen4_moe` defaults for what the file leaves out.
 - When the pin moves to a Transformers that knows `qwen4_moe`, the config will load under that name again and the
   checks for `qwen4_exp_text` will not match. The twin test for the release name fails then.
-- `emmy serve` probes the config on its own path and still does not know the name; vLLM's own support was not checked.
+- `emmy serve` probes the config on its own path and still does not know the name, and the 1Cat fork does not either
+  (entry 15).
 
 ### 13. Two expert profiles could share one twin name
 

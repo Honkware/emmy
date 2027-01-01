@@ -588,6 +588,12 @@ contract lives in [native/ARCHITECTURE.md](native/ARCHITECTURE.md); vLLM remains
   offload process (`VLLM_PLE_CPU_OFFLOAD`), which would build the model again on the meta device. Placing the table
   itself there, the fork sizes the KV cache for it before vLLM widens the attention pages to the Gated DeltaNet state,
   and refuses the narrower pages, so a boot fixes the table's host share (`VLLM_QWEN4EXP_PLE_HOST_GIB`).
+  An EXL3 checkpoint codes the mixers' projections and the n-gram table, and the fork's modules hold no such codes, so
+  both reach them as values. `_decoded_mixer_weights` decodes each coded projection of the rank's layers out of the
+  stream and hands it on under its dense name. exllamav3 writes the n-gram table to `ngram_embedding.safetensors`, which
+  the checkpoint's index does not list and vLLM therefore never streams; `_ngram_table_weights` reads it and hands over
+  its row shards decoded, one at a time. The fork then keeps the table in the model dtype in device memory, 38 GiB for
+  Qwen4-35B-A3B. On a card older than Ampere it takes only an FP8 table and refuses the boot.
   `recipes/Qwen3.8-Flash-Next-NVFP4/serving-v100.env` pins the V100 serving shape with these settings. Of the GDN
   refusals below, a hosted layer takes only the fork's own: `mamba_cache_mode` "all". Captured decode steps and prefix
   caching need nothing more: the fork's modules keep their state in vLLM's blocks, which vLLM copies at a cached
@@ -636,7 +642,8 @@ contract lives in [native/ARCHITECTURE.md](native/ARCHITECTURE.md); vLLM remains
   module parameters are never read. Birth-time spelling re-sources the traced constants from the
   checkpoint and keeps trunk linears on generic factorized contractions, never a dense weight. The coded output head
   invokes the same factorized spelling directly and stays compressed without a separate native path. Any unmatched
-  coded trunk weight aborts compilation.
+  coded trunk weight aborts compilation. A token embedding stored as coded rows (`.trellis` beside `.signs`) is the one
+  trunk weight the load decodes to values, since the runner gathers from it.
 
   **NVFP4 trunk (W4A4).** A modelopt/NVFP4 checkpoint takes the same coded-trunk lane, and its stamp additionally
   runs `spell_static_fp4_activations` (between the coded-weight and trellis spellers, `emmy compile`'s order): each
@@ -1337,7 +1344,8 @@ list does not get the flooring treatment described above, so it can violate the 
   `mamba_cache_mode` "all"; the state layout matches the GDN programs' inputs.
 - `tests/serving/generation/test_gen_fork_attention_load.py` — no GPU, needs vllm: every published key of DeepSeek V4's
   attention and Qwen3.8-Flash-Next's sparse attention, Gated DeltaNet and n-gram PLE lands where the fork's module
-  holds it, and an unmapped key, a doubled shard and an unloaded parameter fail loudly.
+  holds it, and an unmapped key, a doubled shard and an unloaded parameter fail loudly. An EXL3 checkpoint's coded
+  projections and n-gram table arrive there as their decoded values.
 - `tests/serving/generation/test_vllm_plugin_qwen4_exp_gpu.py` — `perf`-marked, runs only in the pinned 1Cat image on
   sm_70: a tiny Qwen3.8-Flash-Next builds under a real vLLM config with the fork's modules registered, the class
   declares the state the hosted Gated DeltaNet layers hold, the checkpoint's weights load into the fork's modules,

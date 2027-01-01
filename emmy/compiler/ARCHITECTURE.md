@@ -340,7 +340,9 @@ once to f16. Leading axes — a stack of experts — ride through like the MXFP4
 activations stay in the model dtype.
 
 **Trellis-coded checkpoints (EXL3).** `loader/exl3.py` owns the pure NumPy reference:
-packed-window extraction, computed codebooks, tile ordering, and the block Hadamard/sign fold.
+packed-window extraction, computed codebooks, tile ordering, and the block Hadamard/sign fold. Embedding tables have a
+row format of their own there (`decode_rows`): each row of a token embedding or an n-gram table is its own `mul1` walk
+behind an fp16 scale. Nothing spells it in-graph; it is decoded to values at load.
 Checkpoint discovery, sibling pairing, codebook markers, and allocation metadata remain in
 `loader/quant.py` and `loader/safetensors.py`.
 

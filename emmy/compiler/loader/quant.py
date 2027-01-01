@@ -80,7 +80,7 @@ F8_SAFETENSORS_DTYPES: dict[str, str] = {"F8_E4M3": "f8e4m3", "F8_E5M2": "f8e5m2
 # (``<module>.trellis``): the fp16 channel vectors, the codebook marker scalars (PRESENCE
 # selects codebook 1 / 2), and the legacy packed sign words of old checkpoints. ``bias``
 # is NOT here — it is a plain tensor the twin/loader reads by its own key.
-_EXL3_SIBLING_LEAVES = ("suh", "svh", "mcg", "mul1", "su", "sv")
+_EXL3_SIBLING_LEAVES = ("suh", "svh", "mcg", "mul1", "su", "sv", "signs")
 
 
 class _PackedInt4(NamedTuple):
